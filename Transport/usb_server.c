@@ -225,6 +225,68 @@ static NTSTATUS UsbServer_AutoDetectDeviceAndPipes(_In_ MACHENIKE_KERNEL_INTERFA
                                                    _Out_writes_(cchMaxPath) PWSTR pszSelectedPath, _In_ ULONG cchMaxPath,
                                                    _In_ BOOLEAN bQuiet);
 
+static BOOLEAN UsbServer_IsValidFrameHeaderAt(_In_reads_bytes_(cbBuf) const UCHAR *pBuf, _In_ ULONG cbBuf,
+                                              _In_ ULONG off, _Out_opt_ PULONG pcbFrameOut)
+{
+    ULONG cbMinimum = USB_SERVER_HEADER_SIZE + sizeof(LEECHRPC_MSG_HDR);
+    if (!pBuf || off > cbBuf || (cbBuf - off) < cbMinimum)
+    {
+        return FALSE;
+    }
+    // 优先锚定 32 位 LEECHRPC_MSGMAGIC 加速过滤绝大多数噪声字节
+    if (*(const ULONG *)(pBuf + off + USB_SERVER_HEADER_SIZE) != LEECHRPC_MSGMAGIC)
+    {
+        return FALSE;
+    }
+    if (*(const ULONG64 *)(pBuf + off) == 0)
+    {
+        return FALSE;
+    }
+    ULONG cbPayload = *(const ULONG *)(pBuf + off + 8);
+    if (cbPayload < sizeof(LEECHRPC_MSG_HDR) || cbPayload > USB_SERVER_SLOT_USABLE_SIZE)
+    {
+        return FALSE;
+    }
+    const LEECHRPC_MSG_HDR *pHdr = (const LEECHRPC_MSG_HDR *)(pBuf + off + USB_SERVER_HEADER_SIZE);
+    if (pHdr->cbMsg != cbPayload || pHdr->tpMsg <= LEECHRPC_MSGTYPE_NA || pHdr->tpMsg > LEECHRPC_MSGTYPE_MAX)
+    {
+        return FALSE;
+    }
+    if (pcbFrameOut)
+    {
+        *pcbFrameOut = USB_SERVER_HEADER_SIZE + cbPayload;
+    }
+    return TRUE;
+}
+
+static BOOLEAN UsbServer_HasValidNextBoundary(_In_reads_bytes_(cbBuf) const UCHAR *pBuf, _In_ ULONG cbBuf, _In_ ULONG nextOff)
+{
+    if (nextOff == cbBuf)
+    {
+        return TRUE;
+    }
+    if (!pBuf || nextOff > cbBuf)
+    {
+        return FALSE;
+    }
+    while ((cbBuf - nextOff) >= USB_SERVER_HEADER_SIZE &&
+           *(const ULONG64 *)(pBuf + nextOff) == 0 &&
+           *(const ULONG *)(pBuf + nextOff + 8) == 0)
+    {
+        nextOff += USB_SERVER_HEADER_SIZE;
+    }
+    if (nextOff == cbBuf)
+    {
+        return TRUE;
+    }
+    ULONG cbRem = cbBuf - nextOff;
+    if (cbRem < USB_SERVER_HEADER_SIZE + sizeof(LEECHRPC_MSG_HDR))
+    {
+        return TRUE;
+    }
+    return UsbServer_IsValidFrameHeaderAt(pBuf, cbBuf, nextOff, NULL);
+}
+
 static BOOLEAN UsbServer_FindResyncFrame(_In_reads_bytes_(cbTail) const UCHAR *pBuf, _In_ ULONG cbTail,
                                          _In_ ULONG cbStart, _Out_ PULONG pFound)
 {
@@ -237,35 +299,42 @@ static BOOLEAN UsbServer_FindResyncFrame(_In_reads_bytes_(cbTail) const UCHAR *p
     ULONG cbLastCandidate = cbTail - cbMinimum;
     for (ULONG pos = cbStart; pos <= cbLastCandidate; ++pos)
     {
-        // 优先锚定 32 位 LEECHRPC_MSGMAGIC 加速过滤绝大多数噪声字节
-        if (*(PULONG)(pBuf + pos + USB_SERVER_HEADER_SIZE) != LEECHRPC_MSGMAGIC)
-        {
-            continue;
-        }
-        if (*(PULONG64)(pBuf + pos) == 0)
-        {
-            continue;
-        }
-
-        ULONG cbPayload = *(PULONG)(pBuf + pos + 8);
-        if (cbPayload < sizeof(LEECHRPC_MSG_HDR) || cbPayload > USB_SERVER_SLOT_USABLE_SIZE)
+        ULONG cbFrame = 0;
+        if (!UsbServer_IsValidFrameHeaderAt(pBuf, cbTail, pos, &cbFrame))
         {
             continue;
         }
         // ADR-0185: 严格保留完整帧边界校验，防假阳性误同步
-        if (cbPayload > cbTail - pos - USB_SERVER_HEADER_SIZE)
-        {
-            continue;
-        }
-
-        PLEECHRPC_MSG_HDR pHdr = (PLEECHRPC_MSG_HDR)(pBuf + pos + USB_SERVER_HEADER_SIZE);
-        if (pHdr->cbMsg != cbPayload || pHdr->tpMsg <= LEECHRPC_MSGTYPE_NA || pHdr->tpMsg > LEECHRPC_MSGTYPE_MAX)
+        if (cbFrame > cbTail - pos)
         {
             continue;
         }
 
         *pFound = pos;
         return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOLEAN UsbServer_FindBoundedResyncFrame(_In_reads_bytes_(cbTail) const UCHAR *pBuf, _In_ ULONG cbTail,
+                                                _In_ ULONG cbStart, _In_ ULONG cbEndExclusive, _Out_ PULONG pFound)
+{
+    ULONG scanPos = cbStart;
+    while (scanPos < cbEndExclusive)
+    {
+        ULONG candidate = 0;
+        if (!UsbServer_FindResyncFrame(pBuf, cbTail, scanPos, &candidate) || candidate >= cbEndExclusive)
+        {
+            return FALSE;
+        }
+        ULONG cbCandFrame = USB_SERVER_HEADER_SIZE + *(const ULONG *)(pBuf + candidate + 8);
+        if (candidate <= cbTail && cbCandFrame <= (cbTail - candidate) &&
+            UsbServer_HasValidNextBoundary(pBuf, cbTail, candidate + cbCandFrame))
+        {
+            *pFound = candidate;
+            return TRUE;
+        }
+        scanPos = candidate + 1;
     }
     return FALSE;
 }
@@ -307,6 +376,13 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
     ULONG curRecvSlot = 0;
     BOOLEAN fRecvSlotPosted[USBHUB_RECV_SLOT_COUNT] = {FALSE, FALSE};
     ULONG cbRemain = 0;
+    LARGE_INTEGER qpcFreq = {0};
+    if (UserVar->Func.KeQueryPerformanceCounter)
+    {
+        UserVar->Func.KeQueryPerformanceCounter(&qpcFreq);
+    }
+    LONGLONG remainTimeoutTicks = (qpcFreq.QuadPart >= 10) ? (qpcFreq.QuadPart / 10) : 0; // 100ms 残片过期阈值
+    LONGLONG qpcRemainStart = 0;
     ULONG cbPendingRead = 0;
     ULONG consecErrors = 0;
     ULONG consecWriteErrors = 0;
@@ -326,6 +402,9 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
 
     while (g_UsbServer.fRunning)
     {
+        // ADR-0198 S1: 2s 节流单目标身份自愈（零 IRP / 零遍历 / 零函数表写入）
+        UsbIdentitySpoofer_Tick(UserVar);
+
         ULONG cbFastRead = 0;
         NTSTATUS status = STATUS_SUCCESS;
         ULONG consumedRecvSlot = 0;
@@ -415,6 +494,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 fRecvSlotPosted[1] = FALSE;
                 curRecvSlot = 0;
                 cbRemain = 0;
+                qpcRemainStart = 0;
                 // ADR-0154: 先 FlushPipe (ABORT_PIPE) 再 ResetPipe
                 UsbHub_AbortPipe(UserVar, TRUE);
                 UsbHub_ResetPipe(UserVar, TRUE);
@@ -442,6 +522,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 curRecvSlot = 0;
                 curSlot = 0;
                 cbRemain = 0;
+                qpcRemainStart = 0;
                 cbPendingRead = 0;
                 consecErrors = 0;
                 consecWriteErrors = 0;
@@ -544,6 +625,23 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
         ULONG segCount = 0;
         BOOLEAN fNeedDesyncReset = FALSE;
 
+        LONGLONG nowQpc = (remainTimeoutTicks > 0) ? UserVar->Func.KeQueryPerformanceCounter(NULL).QuadPart : 0;
+        if (cbRemain > 0)
+        {
+            ULONG cbNewFrame = 0;
+            BOOLEAN fRemainExpired = (remainTimeoutTicks > 0 && qpcRemainStart > 0 && (nowQpc - qpcRemainStart) >= remainTimeoutTicks);
+            BOOLEAN fNewCompleteFrame = (UsbServer_IsValidFrameHeaderAt(pActiveBuf, cbFastRead, 0, &cbNewFrame) &&
+                                         cbNewFrame <= cbFastRead &&
+                                         UsbServer_HasValidNextBoundary(pActiveBuf, cbFastRead, cbNewFrame));
+            if (fRemainExpired || fNewCompleteFrame)
+            {
+                DBG("UsbServer_WorkerThread: Dropping stale partial frame (cbRemain=%u, newRead=%u, expired=%u, newFrame=%u)",
+                    cbRemain, cbFastRead, fRemainExpired ? 1U : 0U, fNewCompleteFrame ? 1U : 0U);
+                cbRemain = 0;
+                qpcRemainStart = 0;
+            }
+        }
+
         if (cbRemain > 0)
         {
             ULONG activeOff = 0;
@@ -568,6 +666,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 {
                     // 12B ZLP-Avoidance 哑元尾标：直接丢弃，剩余原地解析
                     cbRemain = 0;
+                    qpcRemainStart = 0;
                     fStitchComplete = TRUE;
                 }
                 else if (cbStitchPayload < sizeof(LEECHRPC_MSG_HDR) || cbStitchPayload > USB_SERVER_SLOT_USABLE_SIZE)
@@ -575,6 +674,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                     DBG("UsbServer_WorkerThread: Stitched frame length %u invalid/oversized (max %u), dropping residual",
                         cbStitchPayload, USB_SERVER_SLOT_USABLE_SIZE);
                     cbRemain = 0;
+                    qpcRemainStart = 0;
                     if (++consecFrameSyncFailures >= 3)
                     {
                         fNeedDesyncReset = TRUE;
@@ -610,6 +710,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                                 pStitchHdr->dwMagic, pStitchHdr->cbMsg, cbStitchPayload, pStitchHdr->tpMsg);
                             fStitchHdrValid = FALSE;
                             cbRemain = 0;
+                            qpcRemainStart = 0;
                             if (++consecFrameSyncFailures >= 3)
                             {
                                 fNeedDesyncReset = TRUE;
@@ -628,6 +729,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                             {
                                 UserVar->Func.RtlCopyMemory(g_UsbServer.pRecvStitchBuf + cbRemain, pActiveBuf + activeOff, cbAvail);
                                 cbRemain += cbAvail;
+                                qpcRemainStart = nowQpc;
                             }
                             // 首帧仍未收齐，挂回当前消费槽等待下一块
                             if (fNeedRepostConsumed && g_UsbServer.fRunning && !fRecvSlotPosted[consumedRecvSlot])
@@ -649,6 +751,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                         segLens[segCount] = cbFirstFrame;
                         segCount++;
                         cbRemain = 0;
+                        qpcRemainStart = 0;
                         fStitchComplete = TRUE;
                     }
                 }
@@ -771,7 +874,28 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 ULONG cbCurFrame = USB_SERVER_HEADER_SIZE + cbPayload;
                 if (cbAvailNow < cbCurFrame)
                 {
+                    ULONG resyncPos = 0;
+                    if (UsbServer_FindBoundedResyncFrame(pParseBuf, cbRecvTail, cbOffset + 1, cbRecvTail, &resyncPos))
+                    {
+                        DBG("UsbServer_WorkerThread: Discarding truncated frame (have=%u, need=%u), resynced at %u -> %u",
+                            cbAvailNow, cbCurFrame, cbOffset, resyncPos);
+                        consecFrameSyncFailures = 0;
+                        cbOffset = resyncPos;
+                        continue;
+                    }
                     break;
+                }
+                if (!UsbServer_HasValidNextBoundary(pParseBuf, cbRecvTail, cbOffset + cbCurFrame))
+                {
+                    ULONG resyncPos = 0;
+                    if (UsbServer_FindBoundedResyncFrame(pParseBuf, cbRecvTail, cbOffset + 1, cbOffset + cbCurFrame, &resyncPos))
+                    {
+                        DBG("UsbServer_WorkerThread: Discarding coalesced truncated frame (frame=%u, tail=%u), resynced at %u -> %u",
+                            cbCurFrame, cbRecvTail - cbOffset, cbOffset, resyncPos);
+                        consecFrameSyncFailures = 0;
+                        cbOffset = resyncPos;
+                        continue;
+                    }
                 }
 
                 PUCHAR pbPayload = pParseBuf + cbOffset + USB_SERVER_HEADER_SIZE;
@@ -948,10 +1072,12 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                 {
                     UserVar->Func.memmove(g_UsbServer.pRecvStitchBuf, pParseBuf + cbOffset, cbTailLeft);
                     cbRemain = cbTailLeft;
+                    qpcRemainStart = nowQpc;
                 }
                 else
                 {
                     cbRemain = 0;
+                    qpcRemainStart = 0;
                 }
             }
         }
@@ -975,6 +1101,7 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
             fRecvSlotPosted[1] = FALSE;
             curRecvSlot = 0;
             cbRemain = 0;
+            qpcRemainStart = 0;
             consecFrameSyncFailures = 0;
             UsbHub_AbortPipe(UserVar, TRUE);
             UsbHub_ResetPipe(UserVar, TRUE);

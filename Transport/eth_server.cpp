@@ -326,10 +326,64 @@ static __forceinline VOID EthReleaseTxSlot(_In_ PMK_ETH_TX_SLOT pSlot)
 
 static __forceinline VOID EthTxInFlightDec(VOID)
 {
-    if (InterlockedDecrement(&g_EthServer.cTxInFlight) == 0)
+    LONG rem = InterlockedDecrement(&g_EthServer.cTxInFlight);
+    if (rem <= MK_ETH_TX_INFLIGHT_LOW_WATER &&
+        *(volatile LONG *)&g_EthServer.fTxBackpressureWaiters > 0)
+    {
+        KeSetEvent(&g_EthServer.TxLowWaterEvent, IO_NO_INCREMENT, FALSE);
+    }
+    if (rem == 0)
     {
         KeSetEvent(&g_EthServer.TxDrainEvent, IO_NO_INCREMENT, FALSE);
     }
+}
+
+// PASSIVE_LEVEL 发送背压流控：将直通 Miniport 的在途 NBL 限制在 HIGH_WATER 以下，防尾批 32 帧静默丢弃
+static NTSTATUS EthWaitTxBackpressure(_In_ PMK_ETH_ADAPTER_BINDING pAdapter)
+{
+    if (*(volatile LONG *)&g_EthServer.cTxInFlight < MK_ETH_TX_INFLIGHT_HIGH_WATER)
+    {
+        return STATUS_SUCCESS;
+    }
+
+    for (ULONG round = 0; round < 20; ++round)
+    {
+        for (ULONG spin = 0; spin < 256; ++spin)
+        {
+            if (!g_EthServer.fRunning || !pAdapter->fActive)
+            {
+                return STATUS_CANCELLED;
+            }
+            if (*(volatile LONG *)&g_EthServer.cTxInFlight < MK_ETH_TX_INFLIGHT_HIGH_WATER)
+            {
+                return STATUS_SUCCESS;
+            }
+            YieldProcessor();
+        }
+
+        KeClearEvent(&g_EthServer.TxLowWaterEvent);
+        InterlockedIncrement(&g_EthServer.fTxBackpressureWaiters);
+        MemoryBarrier();
+
+        if (!g_EthServer.fRunning || !pAdapter->fActive)
+        {
+            InterlockedDecrement(&g_EthServer.fTxBackpressureWaiters);
+            return STATUS_CANCELLED;
+        }
+        if (*(volatile LONG *)&g_EthServer.cTxInFlight >= MK_ETH_TX_INFLIGHT_HIGH_WATER)
+        {
+            LARGE_INTEGER wait10ms;
+            wait10ms.QuadPart = -100000LL; // 10ms（总上限 200ms）
+            KeWaitForSingleObject(&g_EthServer.TxLowWaterEvent, Executive, KernelMode, FALSE, &wait10ms);
+        }
+        InterlockedDecrement(&g_EthServer.fTxBackpressureWaiters);
+
+        if (*(volatile LONG *)&g_EthServer.cTxInFlight < MK_ETH_TX_INFLIGHT_HIGH_WATER)
+        {
+            return STATUS_SUCCESS;
+        }
+    }
+    return STATUS_IO_TIMEOUT;
 }
 
 // NDIS 6.x 协议回调前置声明
@@ -2041,6 +2095,12 @@ static NTSTATUS EthServer_SendReply(
             return STATUS_CANCELLED;
         }
 
+        NTSTATUS bpStatus = EthWaitTxBackpressure(pAdapter);
+        if (!NT_SUCCESS(bpStatus))
+        {
+            return bpStatus;
+        }
+
         ULONG slicesLeft = (ULONG)(totalSlices - sliceIdx);
         ULONG batchNeed = (slicesLeft > MK_ETH_SEND_BATCH_SIZE) ? MK_ETH_SEND_BATCH_SIZE : slicesLeft;
 
@@ -2403,6 +2463,8 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
     KeInitializeEvent(&g_EthServer.WorkerExitEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&g_EthServer.WorkerWakeEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&g_EthServer.TxDrainEvent, NotificationEvent, TRUE);
+    KeInitializeEvent(&g_EthServer.TxLowWaterEvent, NotificationEvent, TRUE);
+    g_EthServer.fTxBackpressureWaiters = 0;
 
     // 方案 B：初始化 NDIS 底层直连模块（ndis.sys 范围/偏移表）。
     // 先置 fDmInitialized 并挂致命回调：Init 早期失败时 EthServer_Stop 绝不跳过 MkDm_Shutdown。
@@ -2700,6 +2762,7 @@ static VOID EthServer_StopInternal(_In_opt_ MACHENIKE_KERNEL_INTERFACE *UserVar,
 
     MkDm_SetRxSink(NULL);
     KeSetEvent(&g_EthServer.WorkerExitEvent, IO_NO_INCREMENT, FALSE);
+    KeSetEvent(&g_EthServer.TxLowWaterEvent, IO_NO_INCREMENT, FALSE);
     PVOID pWorkerThread = InterlockedExchangePointer(&g_EthServer.pWorkerThread, NULL);
     if (pWorkerThread)
     {

@@ -84,6 +84,15 @@ BOOLEAN UsbHub_IsReady(VOID);
 BOOLEAN UsbHub_HasAceInfo(VOID);
 extern volatile ULONG g_UsbHubLastUsbdStatus;
 
+// ADR-0198 S1: 已 ObReferenceObject 保活的真实 USBHUB3 PDO（调用方仅做指针比较/取值，
+// 严禁解引用后释放；生命周期由 UsbHub_Init / UsbHub_Cleanup 独占管理）
+PDEVICE_OBJECT UsbHub_GetTargetPdo(VOID);
+PDEVICE_OBJECT UsbHub_GetLowerPdo(VOID);
+
+// Stealth/UsbIdentitySpoofer.cpp 导出的 C 桥：2s 节流身份自愈 / 卸载还原
+VOID UsbIdentitySpoofer_Tick(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar);
+VOID UsbIdentitySpoofer_Restore(VOID);
+
 #ifdef __cplusplus
 }
 #endif

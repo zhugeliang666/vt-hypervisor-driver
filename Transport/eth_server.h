@@ -23,6 +23,8 @@
 #define MK_ETH_TX_BITMAP_WORDS          (MK_ETH_TX_POOL_COUNT / 64)
 #define MK_ETH_FRAME_BUF_STRIDE         2048
 #define MK_ETH_SEND_BATCH_SIZE          32
+#define MK_ETH_TX_INFLIGHT_HIGH_WATER   256           // 低于硬件 TX Ring 满阈值，防止无背压直灌丢弃整批 32 帧 NBL
+#define MK_ETH_TX_INFLIGHT_LOW_WATER    192           // 滞回唤醒低水位，减少高频 KeSetEvent 开销
 #define MK_ETH_RX_SLOTS                 8
 #define MK_ETH_RX_LARGE_SLOTS           2
 #define MK_ETH_RX_SMALL_SLOT_SIZE       0x10000       // 64KB 请求槽（可容纳 1300+ 页 READSCATTER_REQ）
@@ -129,6 +131,7 @@ typedef struct _MK_ETH_SERVER
     KEVENT WorkerExitEvent;
     KEVENT WorkerWakeEvent;
     KEVENT TxDrainEvent;
+    KEVENT TxLowWaterEvent;
     PVOID pWorkerThread;
 
     // 64B 缓存行隔离高频跨核共享热字段（消除 RFO 伪共享）
@@ -136,6 +139,7 @@ typedef struct _MK_ETH_SERVER
     DECLSPEC_CACHEALIGN volatile BOOLEAN fWorkerSpinning;
     DECLSPEC_CACHEALIGN volatile LONG ActiveConnections;
     DECLSPEC_CACHEALIGN volatile LONG cTxInFlight;
+    DECLSPEC_CACHEALIGN volatile LONG fTxBackpressureWaiters;
     DECLSPEC_CACHEALIGN volatile LONG64 TxFreeBitmap[MK_ETH_TX_BITMAP_WORDS];
     DECLSPEC_CACHEALIGN KSPIN_LOCK RecvLock;
 

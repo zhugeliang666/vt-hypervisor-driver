@@ -5,6 +5,7 @@
 #include "MachenikeString.h"
 #include "NetMonitor.h"
 #include "UsbMonitor.h"
+#include "UsbIdentitySpoofer.h"
 #include "ApiMonitor.h"
 #include "EtwMonitor.h"
 #include "RpcDispatcher.h"
@@ -2405,6 +2406,7 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
         NetMonitor::Init();
         UsbMonitor::SetUserVar(UserVar);
         UsbMonitor::Init();
+        (VOID)UsbIdentitySpoofer::Initialize(UserVar);
         ApiMonitor::Init(UserVar, g_pPersistentModuleListAnchor);
         EtwMonitor::SetUserVar(UserVar);
         EtwMonitor::Init();

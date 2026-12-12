@@ -1238,6 +1238,10 @@ NTSTATUS UsbHub_Init(
 VOID UsbHub_Cleanup(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar)
 {
     MACHENIKE_KERNEL_INTERFACE *pUv = UserVar ? UserVar : g_pUsbHubUserVar;
+
+    // ADR-0198 S1: 在释放 g_pHubPdo 引用之前把 InstancePath 还原为真实 VID/PID
+    UsbIdentitySpoofer_Restore();
+
     g_HubReady = FALSE;
 
     // 先在 SpinLock 下撤防，确保任何并发的 UsbHub_CancelActiveIrps 不再触碰即将释放的 IRP
@@ -1447,6 +1451,10 @@ NTSTATUS UsbHub_ResetPipe(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ BOOLEAN
 BOOLEAN UsbHub_IsReady(VOID) { return g_HubReady; }
 BOOLEAN UsbHub_HasAceInfo(VOID) { return g_bAceDetected; }
 
+// ADR-0198 S1: 暴露唯一目标 PDO（UsbHub_Init 经 usbccgp FdoC 穿透命中并持引用）
+PDEVICE_OBJECT UsbHub_GetTargetPdo(VOID) { return g_pHubPdo; }
+PDEVICE_OBJECT UsbHub_GetLowerPdo(VOID) { return g_pLowerDev; }
+
 // ★★★ 双缓冲异步预挂接读（xHCI IN DMA 与 CPU RPC 处理 100% 重叠，零动态分配、零 URB 清零）★★★
 NTSTATUS UsbHub_BulkReadAsync(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULONG slotIndex, _In_ PVOID pBuf, _In_ PMDL pMdl,
                               _In_ ULONG cbBuf)
@@ -1615,6 +1623,8 @@ NTSTATUS UsbHub_WaitReadSlot(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ ULON
                     status = pSlot->pIrp->IoStatus.Status;
                     break;
                 }
+                // ADR-0198 S1: 空闲等待 URB 期间借 500ms 守护轮询驱动 2s 节流自愈
+                UsbIdentitySpoofer_Tick(UserVar);
                 continue;
             }
 

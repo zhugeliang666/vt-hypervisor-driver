@@ -2197,16 +2197,13 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
             return FALSE;
         }
 
-        ULONG64 targetPa = 0x1000;
+        ULONG64 reqPa = 0;
         ULONG testReadSize = PAGE_SIZE;
 
         if (pbDataIn && cbDataIn >= sizeof(LC_CMD_BENCHMARK_REQ))
         {
             PLC_CMD_BENCHMARK_REQ pReq = (PLC_CMD_BENCHMARK_REQ)pbDataIn;
-            if (pReq->qwPhysicalAddress != 0)
-            {
-                targetPa = pReq->qwPhysicalAddress;
-            }
+            reqPa = pReq->qwPhysicalAddress;
             if (pReq->cbRead > 0 && pReq->cbRead <= PAGE_SIZE)
             {
                 testReadSize = pReq->cbRead;
@@ -2224,18 +2221,61 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
             return FALSE;
         }
 
+        // 选择合法连续 RAM 区间并跨最多 16384 页 (64MB) 步进，避免单页 0x1000 不可读或纯 L1/TLB 热读失真
+        ULONG64 targetPa = (reqPa != 0) ? (reqPa & ~0xFFFULL) : 0x1000ULL;
+        ULONG64 spanPages = 1;
+        ULONG rangeCount = g_PteEngine.RamRangeCount;
+        if (rangeCount > LC_MAX_RAM_RANGES)
+        {
+            rangeCount = LC_MAX_RAM_RANGES;
+        }
+        if (reqPa != 0)
+        {
+            for (ULONG i = 0; i < rangeCount; ++i)
+            {
+                const LC_RAM_RANGE *r = &g_PteEngine.RamRanges[i];
+                if (targetPa >= r->Start && targetPa + PAGE_SIZE <= r->End)
+                {
+                    ULONG64 avail = (r->End - targetPa) / PAGE_SIZE;
+                    spanPages = (avail > 16384ULL) ? 16384ULL : ((avail > 0) ? avail : 1ULL);
+                    break;
+                }
+            }
+        }
+        if (reqPa == 0 || (rangeCount > 0 && !LcPte_IsValidRamRange(targetPa, testReadSize)))
+        {
+            ULONG64 bestLen = 0;
+            for (ULONG i = 0; i < rangeCount; ++i)
+            {
+                const LC_RAM_RANGE *r = &g_PteEngine.RamRanges[i];
+                ULONG64 alignedStart = (r->Start + 0xFFFULL) & ~0xFFFULL;
+                if (r->End > alignedStart && (r->End - alignedStart) > bestLen)
+                {
+                    bestLen = r->End - alignedStart;
+                    targetPa = alignedStart;
+                }
+            }
+            if (bestLen >= PAGE_SIZE)
+            {
+                ULONG64 avail = bestLen / PAGE_SIZE;
+                spanPages = (avail > 16384ULL) ? 16384ULL : avail;
+            }
+        }
+
         ULONG64 opCount = 0;
         ULONG64 iterCount = 0;
         ULONG64 byteCount = 0;
-        ULONG64 fastHitCount = 0;
 
         ULONG64 start100ns = LcReadInterruptTime100ns();
         ULONG64 targetTime = start100ns + 10000000ULL; // 1秒 = 10,000,000 个 100ns
 
-        // 执行 1 秒无限制高速物理内存直读压测
+        // 执行 1 秒跨页物理内存读压测（复用统一读取入口，覆盖 VT/PTE 实际路径）
         while (TRUE)
         {
-            if (LcPte_CopyPhysical(targetPa, pTestBuf, testReadSize, FALSE))
+            ULONG64 pageIdx = (spanPages > 1) ? ((iterCount * 17ULL) % spanPages) : 0ULL;
+            LARGE_INTEGER liPa;
+            liPa.QuadPart = (LONGLONG)(targetPa + pageIdx * PAGE_SIZE);
+            if (LcPte_ReadPhysicalContiguous(liPa, pTestBuf, testReadSize) == testReadSize)
             {
                 opCount++;
                 byteCount += testReadSize;
@@ -2255,31 +2295,26 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         ULONG64 end100ns = LcReadInterruptTime100ns();
         ULONG64 elapsed100ns = (end100ns > start100ns) ? (end100ns - start100ns) : 1;
 
-        fastHitCount = opCount;
-
         ULONG64 qps = (opCount * 10000000ULL) / elapsed100ns;
-        ULONG64 kbps = (byteCount * 10000000ULL) / (elapsed100ns * 1024ULL);
+        ULONG64 kbps = ((byteCount / 1024ULL) * 10000000ULL) / elapsed100ns;
         ULONG64 mbInt = kbps / 1024ULL;
         ULONG64 mbDec = ((kbps % 1024ULL) * 100ULL) / 1024ULL;
-        ULONG64 hitRate = (opCount > 0) ? ((fastHitCount * 100ULL) / opCount) : 100;
+        ULONG64 successRate = (iterCount > 0) ? ((opCount * 100ULL) / iterCount) : 0;
 
-        // 调试器控制台输出格式化压测报告
         DBG("\n"
             "====================================================================\n"
-            "[BENCHMARK] 1-Second Continuous Memory Read Benchmark Finished!\n"
-            "[BENCHMARK] Target PA     : 0x%016I64X (Read Size: %u bytes)\n"
-            "[BENCHMARK] Total Reads   : %I64u ops (in %I64u.%04I64u sec)\n"
+            "[BENCHMARK] 1-Second Cross-Page Physical Read Benchmark Finished!\n"
+            "[BENCHMARK] Target PA     : 0x%016I64X (Span: %I64u pages, Read: %u bytes)\n"
+            "[BENCHMARK] Total Reads   : %I64u / %I64u ops (in %I64u.%04I64u sec)\n"
             "[BENCHMARK] QPS / Speed   : %I64u reads/sec\n"
             "[BENCHMARK] Bandwidth     : %I64u.%02I64u MB/s\n"
-            "[BENCHMARK] Fast-Path Hit : %I64u%% (%I64u / %I64u)\n"
+            "[BENCHMARK] Success Rate  : %I64u%%\n"
             "====================================================================\n\n",
-            targetPa, testReadSize, opCount, elapsed100ns / 10000000ULL, (elapsed100ns % 10000000ULL) / 1000ULL, qps, mbInt, mbDec, hitRate,
-            fastHitCount, opCount);
+            targetPa, spanPages, testReadSize, opCount, iterCount, elapsed100ns / 10000000ULL,
+            (elapsed100ns % 10000000ULL) / 1000ULL, qps, mbInt, mbDec, successRate);
 
-        // 释放临时读取缓冲
         ctxLC->UserVar->Func.ExFreePoolWithTag(pTestBuf, LC_POOL_TAG);
 
-        // 如果调用者要求返回数据，组装并返回 LC_CMD_BENCHMARK_RSP
         if (ppbDataOut && pcbDataOut && ctxLC->UserVar)
         {
             ULONG cbRsp = sizeof(LC_CMD_BENCHMARK_RSP);
@@ -2290,12 +2325,12 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
                 ctxLC->UserVar->Func.RtlZeroMemory(pRsp, cbRsp);
                 pRsp->TotalOperations = opCount;
                 pRsp->TotalBytes = byteCount;
-                pRsp->FastPathHits = fastHitCount;
+                pRsp->FastPathHits = iterCount;
                 pRsp->Elapsed100ns = elapsed100ns;
                 pRsp->Qps = qps;
                 pRsp->BandwidthMBs = mbInt;
                 pRsp->BandwidthDecMBs = mbDec;
-                pRsp->HitRatePercent = hitRate;
+                pRsp->HitRatePercent = successRate;
 
                 *ppbDataOut = (PUCHAR)pRsp;
                 *pcbDataOut = cbRsp;

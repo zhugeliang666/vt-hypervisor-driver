@@ -115,3 +115,49 @@
 
 **修正 6：字符串层不覆盖 URB 层（判定：成立）**
 - 维持方案 B（PDO 过滤设备完成例程等长改写 `idVendor/idProduct`）为强制配套项，且必须与映射表同值。只做字符串层等于主动制造"实例路径 / 硬件描述符不一致"的检测特征。
+
+## 2026-12-11 S1 定稿（单目标化：零遍历 / 零 IRP / 零函数表写入）
+
+v2 的"`ObReferenceObjectByName(\Driver\USBHUB3)` + `NextDevice` 遍历 0x64 个设备 + 每设备 `IRP_MN_QUERY_ID` 取真实 ID"被本轮实测证伪为不必要：框架自身早已精确命中唯一目标并持引用。
+
+**实测落定（WinDbg 现场）**
+
+| 项 | 实测值 |
+| :--- | :--- |
+| 目标 USBHUB3 PDO | `0xFFFFC98AFAF6D060`（`UsbHub_PenetrateToHub3Pdo` 经 usbccgp `FdoC + 0xF0` 精确命中，`UsbHub_Init` 存入 `g_pHubPdo` 并 `ObReferenceObject` 保活） |
+| 真实 ID | `0x0EA0` / `0x7301`（GMK 系宏键盘复合设备） |
+| 接口节点 | `MI_05`，实例 `a&353991a0&0&0005`，符号链接 `\??\USB#VID_0EA0&PID_7301&MI_05#a&353991a0&0&0005#{dee824ef-…}` |
+| USBHUB3 `IRP_MJ_INTERNAL_DEVICE_CONTROL` | 干净 `Wdf01000` 网关，未被 ACE 挂钩 |
+
+**决策（取代 v2 的遍历形态）**
+1. `Transport/usb_hub.c` 暴露只读锚点 `PDEVICE_OBJECT UsbHub_GetTargetPdo(VOID)`：直接返回 `g_pHubPdo`，调用方仅做指针比较/取值，生命周期仍由 `UsbHub_Init` / `UsbHub_Cleanup` 独占（唯一引用方）。
+2. `Stealth/UsbIdentitySpoofer.{h,cpp}`（纯静态类，零 IAT，全部 API 走 `MACHENIKE_KERNEL_INTERFACE::Func` 动态表）：
+   - `Enforce()`：取锚点 PDO → `ResolveInstancePath()` → `ParseVidPid()` → 命中 `kIdMap` 才做等长覆写；未命中直接返回。
+   - `Restore()`：按记录反向写回真实 hex，`g_Rec.Active` 置 FALSE。
+   - 取值路径先走实测 `*(DevObj+0x138) → +0x28 → devnode → +0x28`，失败再以 8 字节步长自学习 `0x80..0x180`；候选必须通过"高半区 + `MmIsAddressValid` + `UNICODE_STRING` 字段合理性 + `VID_`/`PID_` 双锚点"四重校验。
+   - `SpoofVidPidInPath` 为三态：当前 == 真实 → 写伪造；当前 == 伪造 → 幂等跳过；其余 → 不动。
+3. **挂接点实测修正**：`RunGenericMaintenanceTasks`（ADR-0143 的 2s 工作项）被 `#if ENABLE_VT_FRAMEWORK && ENABLE_DEBUG_SHELLCODE_IMAGE && VT_DEBUG_NOTEPAD_NPT_TEST` 整体包裹，而 `BUILD_MODE_LEECH` 下这三个均为 0，**该函数在当前主线构建中不参与编译**。故 2s 自愈改挂在真实存在的周期点：`UsbServer_WorkerThread` 主循环内 `UsbIdentitySpoofer_Tick(UserVar)`（QPC 节流 2s，`PASSIVE_LEVEL` worker 线程）。
+4. `UsbIdentitySpoofer::Initialize(UserVar)` 挂在 `DriverCore::Initialize` 的 `UsbMonitor::Init()` 之后；`UsbIdentitySpoofer_Restore()` 挂在 `UsbHub_Cleanup` 首部、`g_HubReady = FALSE` 与 `ObfDereferenceObject(g_pHubPdo)` 之前，保证卸载后不残留伪造标识。
+5. C 边界用 `extern "C"` 双桥（`UsbIdentitySpoofer_Tick` / `UsbIdentitySpoofer_Restore`），由 `Transport/usb_hub.h` 的 `extern "C"` 块统一声明，`*.c` 侧无 C++ 类视图。
+
+**为何这版是安全的**
+- 零遍历：不碰 `DeviceObject → NextDevice` 链，`NextDevice` 竞态消失。
+- 零 IRP：不发 `IRP_MN_QUERY_ID`，不惊动 ACE 的 PnP 钩子。
+- 零函数表写入：不碰 USBHUB3 的 `MajorFunction`，`0x14000B159` 自校验不可能命中。
+- 单一目标：只改 4 个 `WCHAR`，其余设备一字节不动，"全机同 VID"特征彻底消失。
+- 通信不断：`UsbServer` 打开的是 `IoRegisterDeviceInterface` 登记的符号链接（独立持久化，不依赖 `InstancePath` 缓存），改缓存后 `PipeIn`/`PipeOut` 照常收发。
+- 可逆：`Restore()` 写回 `0EA0`/`7301`。
+
+**S2 / S3 的启用条件（暂不上）**
+- S3（顺手）：若 ACE `0x69E6A665` 枚举侧仍可见原 ID，遍历 `\Driver\usbccgp` 链改 `USB\VID_…&PID_…&MI_05\a&353991a0&0&0005` 该 devnode（同一套 hex 覆写）。
+- S2（按实测）：仅当 S1 上线后 ACE 仍告警/仍封停，才判定其为 URB 直读描述符交叉校验。按隐蔽性排序为 EPT/NPT 双视图（ADR-0074/0181）> attach filter + 完成例程改写 `idVendor/idProduct`（offset 8/10）> Hook `MajorFunction[0x0F]`（禁止，必被 dispatch 扫描命中）。
+
+**验证命令**
+```
+# 改后立即回读（PDO 取本次日志实测值）
+dt nt!_UNICODE_STRING (poi(poi(FFFFC98AFAF6D060+0x138)+0x28)+0x28)
+# 期望：USB\VID_046D&PID_C52B\a&353991a0&0&0005，Length 与改前一致
+```
+- 确认 `PipeIn`/`PipeOut` 数据面不断流（`UsbServer_WorkerThread` 日志）；
+- 触发 ACE `0x69E6A665` 枚举，确认返回 ID 已为 `046D/C52B`，`0x69E6A668` 复停命令不再命中记录表；
+- 拔插一次确认 2s 自愈重新写入新 devnode。

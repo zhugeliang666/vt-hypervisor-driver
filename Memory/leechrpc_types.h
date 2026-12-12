@@ -87,14 +87,14 @@ typedef struct _LC_CMD_BENCHMARK_REQ
 
 typedef struct _LC_CMD_BENCHMARK_RSP
 {
-    ULONG64 TotalOperations; // 1秒实际读取总次数 (QPS)
+    ULONG64 TotalOperations; // 1秒实际读取成功总次数
     ULONG64 TotalBytes;      // 1秒读取总字节数
-    ULONG64 FastPathHits;    // 快路径无锁直读命中次数
+    ULONG64 FastPathHits;    // 1秒总迭代尝试次数（保持 ABI 槽位兼容）
     ULONG64 Elapsed100ns;    // 实际压测耗时 (100ns 单位)
     ULONG64 Qps;             // 换算每秒读取次数
     ULONG64 BandwidthMBs;    // 吞吐带宽整数部分 (MB/s)
     ULONG64 BandwidthDecMBs; // 吞吐带宽小数部分 (两位有效数字)
-    ULONG64 HitRatePercent;  // 快路径命中率百分比 (0~100)
+    ULONG64 HitRatePercent;  // 读取成功率百分比 (0~100)
 } LC_CMD_BENCHMARK_RSP, *PLC_CMD_BENCHMARK_RSP;
 #pragma pack(pop)
 

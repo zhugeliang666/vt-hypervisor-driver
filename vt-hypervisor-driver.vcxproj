@@ -280,6 +280,8 @@
     </ClCompile>
     <ClCompile Include="Stealth\UsbMonitor.cpp">
     </ClCompile>
+    <ClCompile Include="Stealth\UsbIdentitySpoofer.cpp">
+    </ClCompile>
     <ClCompile Include="Stealth\ApiMonitor.cpp">
     </ClCompile>
     <ClCompile Include="Stealth\EtwMonitor.cpp">
@@ -323,6 +325,7 @@
     <ClInclude Include="Stealth\WfpBypass.h" />
     <ClInclude Include="Stealth\NetMonitor.h" />
     <ClInclude Include="Stealth\UsbMonitor.h" />
+    <ClInclude Include="Stealth\UsbIdentitySpoofer.h" />
     <ClInclude Include="Stealth\ApiMonitor.h" />
     <ClInclude Include="Stealth\EtwMonitor.h" />
     <ClInclude Include="Stealth\VtEngine.h" />
