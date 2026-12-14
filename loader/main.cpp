@@ -1293,8 +1293,6 @@ int wmain(int argc, wchar_t *argv[])
 
     // ---- 默认传入上报 URL 参数 ----
     strcpy_s(bootConfigEx.LoginUrl, sizeof(bootConfigEx.LoginUrl), "https://112.5.37.106:4000");
-    strcpy_s(bootConfigEx.ApiUrl, sizeof(bootConfigEx.ApiUrl), "https://112.5.37.106:4000");
-    strcpy_s(bootConfigEx.ReportUrl, sizeof(bootConfigEx.ReportUrl), "https://112.5.37.106:4000");
 
     for (int i = 1; i < argc; i++)
     {
@@ -1387,27 +1385,12 @@ int wmain(int argc, wchar_t *argv[])
                 memcpy(&bootConfigEx.Base.SessionToken[8], &st2, 8);
             }
         }
-        else if (_wcsicmp(argv[i], L"--api-url") == 0)
-        {
-            if (i + 1 < argc)
-            {
-                WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, bootConfigEx.ApiUrl, sizeof(bootConfigEx.ApiUrl), NULL,
-                                    NULL);
-            }
-        }
-        else if (_wcsicmp(argv[i], L"--login-url") == 0)
+        else if (_wcsicmp(argv[i], L"--api-url") == 0 || _wcsicmp(argv[i], L"--login-url") == 0 ||
+                 _wcsicmp(argv[i], L"--report-url") == 0)
         {
             if (i + 1 < argc)
             {
                 WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, bootConfigEx.LoginUrl, sizeof(bootConfigEx.LoginUrl),
-                                    NULL, NULL);
-            }
-        }
-        else if (_wcsicmp(argv[i], L"--report-url") == 0)
-        {
-            if (i + 1 < argc)
-            {
-                WideCharToMultiByte(CP_UTF8, 0, argv[++i], -1, bootConfigEx.ReportUrl, sizeof(bootConfigEx.ReportUrl),
                                     NULL, NULL);
             }
         }
@@ -1787,8 +1770,7 @@ int wmain(int argc, wchar_t *argv[])
 #else
         LOG_INFO("Boot Transport: [Disabled] (Token=0x%08X)", bootConfigEx.Base.AuthToken);
 #endif
-        LOG_INFO("Boot URLs: Login=%s, Api=%s, Report=%s", bootConfigEx.LoginUrl, bootConfigEx.ApiUrl,
-                 bootConfigEx.ReportUrl);
+        LOG_INFO("Boot URL: Login=%s", bootConfigEx.LoginUrl);
     }
     else
     {

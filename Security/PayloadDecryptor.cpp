@@ -5,11 +5,62 @@
 
 typedef PVOID(NTAPI *FuncTypeDef_PsGetProcessPeb)(_In_ PEPROCESS Process);
 
+static __forceinline BOOLEAN IsValidUserRange(const VOID *ptr, SIZE_T len)
+{
+    ULONG_PTR start = (ULONG_PTR)ptr;
+    if (start < 0x10000ULL || start >= 0x00007FFFFFFF0000ULL || len == 0)
+    {
+        return FALSE;
+    }
+    if (len > (0x00007FFFFFFF0000ULL - start))
+    {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// 将 VMP 解密与校验独立至无 __try/__except 约束的纯内核栈副本函数，避免 VM 与 SEH 帧交叉损坏
+__declspec(noinline) static BOOLEAN DecryptAndVerifyAnchorPayload(IN ULONG devToken,
+                                                                  IN const DRV_USER_PAYLOAD_ANCHOR *pAnchorCopy,
+                                                                  OUT PDRV_BOOT_CONFIG_EX outConfig)
+{
+    volatile BOOLEAN ok = FALSE;
+    VMProtectBeginUltra("DrvSecurity::DecryptAndValidatePayload");
+    do
+    {
+        UCHAR key[24];
+        memcpy(&key[0], g_SipHashKey, 16);
+        memcpy(&key[16], &devToken, 4);
+        memcpy(&key[20], &pAnchorCopy->Nonce, 4);
+
+        DRV_BOOT_CONFIG_EX plainCfg;
+        memcpy(&plainCfg, pAnchorCopy->CipherData, sizeof(DRV_BOOT_CONFIG_EX));
+        Utils::Rc4Decrypt((UCHAR *)&plainCfg, sizeof(DRV_BOOT_CONFIG_EX), key, sizeof(key));
+
+        ULONG calcSum = Utils::CalcAdler32((const UCHAR *)&plainCfg, sizeof(plainCfg));
+        if (plainCfg.Base.Magic == DRV_BOOT_CONFIG_MAGIC && calcSum == pAnchorCopy->Checksum)
+        {
+            memcpy(outConfig, &plainCfg, sizeof(DRV_BOOT_CONFIG_EX));
+            ok = TRUE;
+        }
+        else
+        {
+            DBG("[-] DrvSecurity::ScanAndDecryptUserPayload: Payload validation failed! "
+                "Magic=0x%08X (exp 0x%08X), Checksum=0x%08X (exp 0x%08X)",
+                plainCfg.Base.Magic, DRV_BOOT_CONFIG_MAGIC, calcSum, pAnchorCopy->Checksum);
+        }
+        RtlSecureZeroMemory(&plainCfg, sizeof(plainCfg));
+        RtlSecureZeroMemory(key, sizeof(key));
+    } while (FALSE);
+    VMProtectEnd();
+    return ok;
+}
+
 static NTSTATUS ScanModuleSectionsForAnchor(IN PVOID baseAddress, IN ULONG devToken, IN UINT64 expectedTag0,
                                             IN UINT64 expectedTag1, OUT PDRV_BOOT_CONFIG_EX outConfig,
                                             IN OUT PBOOLEAN pbFoundTag, OUT PVOID *ppMatchedAnchor)
 {
-    if (!baseAddress || (ULONG_PTR)baseAddress >= 0x00007FFFFFFFFFFFULL)
+    if (!IsValidUserRange(baseAddress, sizeof(IMAGE_DOS_HEADER)))
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -24,7 +75,16 @@ static NTSTATUS ScanModuleSectionsForAnchor(IN PVOID baseAddress, IN ULONG devTo
             return STATUS_INVALID_IMAGE_FORMAT;
         }
 
-        PIMAGE_NT_HEADERS64 pNt = (PIMAGE_NT_HEADERS64)((PUCHAR)baseAddress + pDos->e_lfanew);
+        if (pDos->e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER) || (ULONG)pDos->e_lfanew > 0x100000UL)
+        {
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+
+        PIMAGE_NT_HEADERS64 pNt = (PIMAGE_NT_HEADERS64)((PUCHAR)baseAddress + (ULONG)pDos->e_lfanew);
+        if (!IsValidUserRange(pNt, sizeof(IMAGE_NT_HEADERS64)))
+        {
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
         if (pNt->Signature != IMAGE_NT_SIGNATURE)
         {
             return STATUS_INVALID_IMAGE_FORMAT;
@@ -36,6 +96,10 @@ static NTSTATUS ScanModuleSectionsForAnchor(IN PVOID baseAddress, IN ULONG devTo
         {
             numSecs = 64;
         }
+        if (numSecs == 0 || !IsValidUserRange(pSec, (SIZE_T)numSecs * sizeof(IMAGE_SECTION_HEADER)))
+        {
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
 
         for (USHORT i = 0; i < numSecs; i++, pSec++)
         {
@@ -45,7 +109,8 @@ static NTSTATUS ScanModuleSectionsForAnchor(IN PVOID baseAddress, IN ULONG devTo
                 PUCHAR secVA = (PUCHAR)baseAddress + pSec->VirtualAddress;
                 ULONG secSize = (pSec->Misc.VirtualSize > pSec->SizeOfRawData) ? pSec->Misc.VirtualSize : pSec->SizeOfRawData;
 
-                if (secSize >= sizeof(DRV_USER_PAYLOAD_ANCHOR) && secSize <= 0x10000000UL)
+                if (secSize >= sizeof(DRV_USER_PAYLOAD_ANCHOR) && secSize <= 0x10000000UL &&
+                    IsValidUserRange(secVA, secSize))
                 {
                     ULONG maxOffset = secSize - sizeof(DRV_USER_PAYLOAD_ANCHOR);
                     for (ULONG pageBase = 0; pageBase <= maxOffset; pageBase += PAGE_SIZE)
@@ -73,22 +138,9 @@ static NTSTATUS ScanModuleSectionsForAnchor(IN PVOID baseAddress, IN ULONG devTo
                                         continue;
                                     }
 
-                                    VMProtectBeginUltra("DrvSecurity::DecryptAndValidatePayload");
-                                    // 派生解密密钥: g_SipHashKey (16B) + devToken (4B) + Nonce (4B)
-                                    UCHAR key[24];
-                                    memcpy(&key[0], g_SipHashKey, 16);
-                                    memcpy(&key[16], &devToken, 4);
-                                    memcpy(&key[20], &pAnchor->Nonce, 4);
-
-                                    DRV_BOOT_CONFIG_EX plainCfg;
-                                    memcpy(&plainCfg, pAnchor->CipherData, sizeof(DRV_BOOT_CONFIG_EX));
-                                    Utils::Rc4Decrypt((UCHAR *)&plainCfg, sizeof(DRV_BOOT_CONFIG_EX), key, sizeof(key));
-
-                                    // 校验 Adler32 与 Magic
-                                    ULONG calcSum = Utils::CalcAdler32((const UCHAR *)&plainCfg, sizeof(plainCfg));
-                                    if (plainCfg.Base.Magic == DRV_BOOT_CONFIG_MAGIC && calcSum == pAnchor->Checksum)
+                                    DRV_USER_PAYLOAD_ANCHOR anchorCopy = *pAnchor;
+                                    if (DecryptAndVerifyAnchorPayload(devToken, &anchorCopy, outConfig))
                                     {
-                                        memcpy(outConfig, &plainCfg, sizeof(DRV_BOOT_CONFIG_EX));
                                         if (ppMatchedAnchor)
                                         {
                                             *ppMatchedAnchor = pAnchor;
@@ -106,13 +158,7 @@ static NTSTATUS ScanModuleSectionsForAnchor(IN PVOID baseAddress, IN ULONG devTo
                                         }
                                         status = STATUS_SUCCESS;
                                     }
-                                    else
-                                    {
-                                        DBG("[-] DrvSecurity::ScanAndDecryptUserPayload: Payload validation failed! "
-                                            "Magic=0x%08X (exp 0x%08X), Checksum=0x%08X (exp 0x%08X)",
-                                            plainCfg.Base.Magic, DRV_BOOT_CONFIG_MAGIC, calcSum, pAnchor->Checksum);
-                                    }
-                                    VMProtectEnd();
+                                    RtlSecureZeroMemory(&anchorCopy, sizeof(anchorCopy));
                                     if (status == STATUS_SUCCESS)
                                         break;
                                 }
@@ -190,18 +236,23 @@ NTSTATUS DrvSecurity::ScanAndDecryptUserPayload(IN ULONG devToken, OUT PDRV_BOOT
         {
             FuncTypeDef_PsGetProcessPeb pfnPsGetProcessPeb = (FuncTypeDef_PsGetProcessPeb)pfnPebAddr;
             PUCHAR pPeb = (PUCHAR)pfnPsGetProcessPeb(pProcess);
-            if (pPeb && (ULONG_PTR)pPeb < 0x00007FFFFFFFFFFFULL)
+            if (IsValidUserRange(pPeb + 0x18, sizeof(PUCHAR)))
             {
                 __try
                 {
                     PUCHAR pLdr = *(PUCHAR *)(pPeb + 0x18); // PEB->Ldr
-                    if (pLdr && (ULONG_PTR)pLdr < 0x00007FFFFFFFFFFFULL)
+                    if (IsValidUserRange(pLdr + 0x10, sizeof(LIST_ENTRY)))
                     {
                         PLIST_ENTRY pHead = (PLIST_ENTRY)(pLdr + 0x10); // InLoadOrderModuleList
                         PLIST_ENTRY pCurr = pHead->Flink;
-                        for (ULONG modIdx = 0; modIdx < 128 && pCurr && pCurr != pHead; modIdx++, pCurr = pCurr->Flink)
+                        for (ULONG modIdx = 0; modIdx < 128 && pCurr && pCurr != pHead; modIdx++)
                         {
+                            if (!IsValidUserRange(pCurr, 0x40))
+                            {
+                                break;
+                            }
                             PVOID dllBase = *(PVOID *)((PUCHAR)pCurr + 0x30); // LDR_DATA_TABLE_ENTRY->DllBase
+                            PLIST_ENTRY pNext = pCurr->Flink;
                             if (dllBase && dllBase != baseAddress)
                             {
                                 NTSTATUS modSt = ScanModuleSectionsForAnchor(dllBase, devToken, expectedTag0,
@@ -213,6 +264,7 @@ NTSTATUS DrvSecurity::ScanAndDecryptUserPayload(IN ULONG devToken, OUT PDRV_BOOT
                                     break;
                                 }
                             }
+                            pCurr = pNext;
                         }
                     }
                 }

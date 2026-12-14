@@ -31,11 +31,17 @@ __declspec(dllimport) void __stdcall VMProtectBeginVirtualizationLockByKey(const
 __declspec(dllimport) void __stdcall VMProtectBeginUltraLockByKey(const char *MarkerName);
 __declspec(dllimport) void __stdcall VMProtectEnd(void);
 void _ReadWriteBarrier(void);
+#if !defined(__clang__)
+void __nop(void);
+#endif
 
 #ifdef __cplusplus
 }
 #endif
 #pragma intrinsic(_ReadWriteBarrier)
+#if !defined(__clang__)
+#pragma intrinsic(__nop)
+#endif
 
 #if defined(__clang__) && defined(_WIN64)
 // ReleaseLLVM 下免疫 -mllvm --string-obfus 对 MarkerName 的加密，强制生成紧邻的 lea rcx, [rip+disp32] + call [rip+disp32]
@@ -66,6 +72,7 @@ void _ReadWriteBarrier(void);
     do                                                                                                                 \
     {                                                                                                                  \
         VMProtectEnd();                                                                                                \
+        __nop();                                                                                                       \
         _ReadWriteBarrier();                                                                                           \
     } while (0)
 #endif

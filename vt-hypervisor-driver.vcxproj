@@ -9,6 +9,10 @@
       <Configuration>Release</Configuration>
       <Platform>x64</Platform>
     </ProjectConfiguration>
+    <ProjectConfiguration Include="ReleaseWithVmp|x64">
+      <Configuration>ReleaseWithVmp</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{A967E968-3161-4DB0-B02D-1D3785BB0D16}</ProjectGuid>
@@ -17,7 +21,7 @@
     <MinimumVisualStudioVersion>12.0</MinimumVisualStudioVersion>
     <Configuration>Release</Configuration>
     <Platform Condition="'$(Platform)' == ''">x64</Platform>
-    <RootNamespace>Machenike</RootNamespace>
+    <RootNamespace>vt-hypervisor-driver</RootNamespace>
     <WindowsTargetPlatformVersion>$(LatestTargetPlatformVersion)</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -31,6 +35,14 @@
     <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <TargetVersion>Windows10</TargetVersion>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
+    <ConfigurationType>Driver</ConfigurationType>
+    <DriverType>WDM</DriverType>
+    <Driver_SpectreMitigation>Spectre</Driver_SpectreMitigation>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseWithVmp|x64'" Label="Configuration">
     <TargetVersion>Windows10</TargetVersion>
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>WindowsKernelModeDriver10.0</PlatformToolset>
@@ -57,6 +69,12 @@
     <TargetName>i225v</TargetName>
     <OutDir>$(ProjectDir)bin\Release\</OutDir>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseWithVmp|x64'">
+    <DebuggerFlavor>DbgengKernelDebugger</DebuggerFlavor>
+    <EnableInf2cat>false</EnableInf2cat>
+    <TargetName>i225v</TargetName>
+    <OutDir>$(ProjectDir)bin\ReleaseWithVmp\</OutDir>
+  </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <DriverSign>
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
@@ -68,7 +86,7 @@
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
       <ExceptionHandling>false</ExceptionHandling>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>ENABLE_VMP_PROTECTION=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -100,7 +118,31 @@
       <ControlFlowGuard>false</ControlFlowGuard>
       <LanguageStandard>Default</LanguageStandard>
       <TreatWarningAsError>false</TreatWarningAsError>
-      <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>ENABLE_VMP_PROTECTION=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseWithVmp|x64'">
+    <DriverSign>
+      <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
+    </DriverSign>
+    <Link>
+      <GenerateMapFile>true</GenerateMapFile>
+      <GenerateDebugInformation>false</GenerateDebugInformation>
+      <EntryPointSymbol>DriverEntry</EntryPointSymbol>
+      <AdditionalDependencies>$(ProjectDir)VMProtectDDK64.lib;ndis.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <RandomizedBaseAddress>true</RandomizedBaseAddress>
+      <DataExecutionPrevention>true</DataExecutionPrevention>
+      <FixedBaseAddress>false</FixedBaseAddress>
+      <AdditionalOptions>%(AdditionalOptions) /IGNORE:4216</AdditionalOptions>
+    </Link>
+    <ClCompile>
+      <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories);$(ProjectDir);$(ProjectDir)Core;$(ProjectDir)Input;$(ProjectDir)Security;$(ProjectDir)Diagnostics;$(ProjectDir)Memory;$(ProjectDir)Transport;$(ProjectDir)Stealth;</AdditionalIncludeDirectories>
+      <BufferSecurityCheck>false</BufferSecurityCheck>
+      <ControlFlowGuard>false</ControlFlowGuard>
+      <LanguageStandard>Default</LanguageStandard>
+      <TreatWarningAsError>false</TreatWarningAsError>
+      <PreprocessorDefinitions>ENABLE_VMP_PROTECTION=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalOptions>%(AdditionalOptions) /Gs9999999 /utf-8</AdditionalOptions>
     </ClCompile>
   </ItemDefinitionGroup>
@@ -143,6 +185,8 @@
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
   <Target Name="AutoSignDriver" AfterTargets="Build">
+    <Message Condition="'$(Configuration)'=='ReleaseWithVmp'" Text="[+] Auto VMP Protecting Driver: $(TargetPath)" Importance="high" />
+    <Exec Condition="'$(Configuration)'=='ReleaseWithVmp'" Command="&quot;E:\Project\security-sdk\vmp-auto-encrypt\vmp\VMProtect_Con.exe&quot; &quot;$(TargetPath)&quot; &quot;$(TargetPath)&quot; -pf &quot;$(ProjectDir)i225v.sys.vmp&quot;" />
     <Message Text="[+] Auto Signing Driver: $(TargetPath)" Importance="high" />
     <Exec Command="E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f &quot;$(TargetPath)&quot; /ac" />
   </Target>

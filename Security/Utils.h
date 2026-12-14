@@ -80,6 +80,8 @@ class Utils
     static ULONG CalcAdler32(IN const UCHAR *data, IN SIZE_T len);
     static void Rc4Encrypt(IN OUT UCHAR *data, IN ULONG len, IN const UCHAR *key, IN ULONG keyLen);
     static void Rc4Decrypt(IN OUT UCHAR *data, IN ULONG len, IN const UCHAR *key, IN ULONG keyLen);
+    static void Sha256(IN const UCHAR *data, IN SIZE_T len, OUT UCHAR digest[32]);
+    static BOOLEAN VerifyServerEcdsaP256(IN const UCHAR *message, IN SIZE_T messageLen, IN const UCHAR sig64[64]);
 
     static FORCEINLINE ULONG HashStringImulMagicExA(IN const PCHAR s, IN SIZE_T Length, IN BOOLEAN bIgnoreCase)
     {

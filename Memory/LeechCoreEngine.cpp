@@ -28,177 +28,284 @@ LC_MAIN_CONTEXT g_ctx = {0};
 extern BOOLEAN MachenikeReadMsrSafe(ULONG MsrIndex, PULONG64 pValue);
 extern BOOLEAN MachenikeGetCpuid(ULONG FunctionId, PULONG pEax, PULONG pEbx, PULONG pEcx, PULONG pEdx);
 // ============================================================================
-// 高性能轻量级 System PTE 驻留窗口缓存 (PTE-Cache)
+// 高性能轻量级 Per-CPU 独立 System PTE 驻留窗口缓存 (PTE-Cache)
 // 特性：
-// 1. 驻留缓存：PTE 映射后不频繁清除，命中直接纳秒级内存解引用读取
-// 2. 硬件级反 ACE/EDR：显式启用 Bit 63 NX (No-Execute) 标志位，杜绝 W+X 异常
-// 3. 读写分离权限：读操作强制 Read-Only (NX=1, RW=0)，仅写操作开启 Write=1
-// 4. 并发无锁快路径：4096 槽黄金平衡斐波那契散列 + Sequence Lock 极速无锁并发读取，零锁竞争
+// 1. Per-CPU 独立零锁窗口：DISPATCH_LEVEL 禁止切核，消除跨核 TLB 竞态与锁竞争
+// 2. 64B 缓存行对齐 (DECLSPEC_CACHEALIGN)：彻底消除跨核伪共享
+// 3. 读写分离权限：NX=1 无 Global 位；写后立即恢复只读 PTE 并 __invlpg
+// 4. 物理 RAM 白名单校验 + 动态 MAXPHYADDR 保留位防御，拒绝 MMIO/物理空洞
 // ============================================================================
-#define LC_PTE_SLOT_COUNT 4096
-#define LC_PTE_INVALID_PFN 0xFFFFFFFFFFFFFFFFULL
+#define LC_PTE_SLOT_COUNT      4096U
+#define LC_PTE_MAX_CPUS        128U
+#define LC_PTE_MIN_SLOTS_CPU   32U
+#define LC_PTE_INVALID_PFN     0xFFFFFFFFFFFFFFFFULL
+#define LC_PTE_IRQL_BATCH_PAGES 16U
+#define LC_MAX_RAM_RANGES      512U
 
 // PTE 属性标志常量
-// Bit 63: NX (No-Execute，防 W+X 违规与 ACE 扫描) = 0x8000000000000000ULL
+// Bit 63: NX (No-Execute) = 0x8000000000000000ULL
 // Bit 1: Write = 0x2ULL
 // Bit 0: Valid/Present = 0x1ULL
-// 负向知识：严禁置位 Bit 8 Global (0x100)，避免多核硬件 TLB 永久锁定残留映射导致跨核脏读
-#define LC_PTE_FLAGS_READ (0x8000000000000001ULL)  // NX(1) | Present(1) [纯只读数据页]
+// 严禁置位 Bit 8 Global (0x100)
+#define LC_PTE_FLAGS_READ  (0x8000000000000001ULL) // NX(1) | Present(1) [纯只读数据页]
 #define LC_PTE_FLAGS_WRITE (0x8000000000000003ULL) // NX(1) | Write(1) | Present(1)
+#define LC_PHYS_HIGH_MASK  (0xFFFF000000000000ULL)
 
-typedef struct _LC_PTE_SLOT
+typedef struct DECLSPEC_CACHEALIGN _LC_PTE_SLOT
 {
     PVOID pMappedPage;
     ULONG64 *pPteVa;
     ULONG64 OriginalPte;
-    volatile ULONG64 CachedPfn;   // 驻留映射的物理页帧号 (PhysAddr >> 12)
-    volatile LONG64 TlbValidMask; // 已刷新当前 CachedPfn 本地硬件 TLB 的逻辑核位图 (64 核)
-    volatile LONG isWritable;     // 当前槽位是否具备可写权限
-    volatile LONG Lock;           // 槽位重映射排他自旋锁
-    volatile LONG Sequence;       // 槽位版本序列号 (偶数=稳定可读，奇数=换页修改中)
+    ULONG64 CachedPfn; // 本核驻留映射的物理页帧号 (PhysAddr >> 12)
 } LC_PTE_SLOT, *PLC_PTE_SLOT;
 
-static __forceinline LONG64 LcPte_GetCurrentCpuBit(VOID)
+typedef struct _LC_RAM_RANGE
 {
-    return (1LL << (__readgsbyte(0x184) & 63U));
-}
+    ULONG64 Start;
+    ULONG64 End; // exclusive
+} LC_RAM_RANGE;
 
 typedef struct _LC_PTE_ENGINE
 {
     ULONG64 PteBase;
-    BOOLEAN fInitialized;
+    ULONG64 MaxPhyAddrMask;
+    ULONG64 ReservedPhyMask;
+    ULONG64 PhysPageMask;
+    ULONG CpuCount;
+    ULONG SlotsPerCpu;
+    ULONG SlotShift;
+    ULONG TotalSlots;
+    volatile LONG fInitialized;
+    volatile LONG ActiveUsers;
+    ULONG RamRangeCount;
+    LC_RAM_RANGE RamRanges[LC_MAX_RAM_RANGES];
     LC_PTE_SLOT Slots[LC_PTE_SLOT_COUNT];
 } LC_PTE_ENGINE, *PLC_PTE_ENGINE;
 
 static LC_PTE_ENGINE g_PteEngine = {0};
 
-// ============================================================================
-// 内存读取吞吐量与 QPS 实时性能监测引擎 (Lock-Free 1Hz 节流采样)
-// 1. 无锁原子累加：支持多核心高并发直读，零锁开销
-// 2. 1Hz 单核抢占节流：严格防范 DbgPrint 自旋锁风暴 (ADR-0004 规范)
-// 3. 纯 64 位整数定点换算：杜绝内核浮点操作导致的上下文异常
-// ============================================================================
-#define LC_ENABLE_READ_STATS 0
-
-#if LC_ENABLE_READ_STATS
-typedef struct _LC_READ_PERF_STATS
+static __forceinline ULONG LcPte_GetCurrentCpuIndex(VOID)
 {
-    volatile LONG64 TotalReadReqs;  // 累计读取总请求数
-    volatile LONG64 TotalReadBytes; // 累计读取总字节数
-    volatile LONG64 PeriodReadReqs; // 当前周期读取请求数
-    volatile LONG64 PeriodPages;    // 当前周期读取物理页数
-    volatile LONG64 PeriodFastHits; // 当前周期快路径命中页数
-    volatile LONG64 PeriodBytes;    // 当前周期读取总字节数
-    volatile LONG64 LastReportTime; // 上次打印的 100ns 系统时间戳
-    volatile LONG ReportingGate;    // 1Hz 打印放行栅栏 (CAS 单核抢占)
-} LC_READ_PERF_STATS;
-
-static LC_READ_PERF_STATS g_LcPteStats = {0};
-
-static __forceinline VOID LcPte_RecordReadStat(ULONG BytesRead, BOOLEAN fFastHit)
-{
-    _InterlockedIncrement64(&g_LcPteStats.PeriodPages);
-    _InterlockedExchangeAdd64(&g_LcPteStats.PeriodBytes, (LONG64)BytesRead);
-    if (fFastHit)
-    {
-        _InterlockedIncrement64(&g_LcPteStats.PeriodFastHits);
-    }
+    // Windows x64 KPCR+0x180 为内嵌 KPRCB，+0x184 为 32 位逻辑处理器号 (支持 >64 核)
+    return __readgsdword(0x184);
 }
 
-static VOID LcPte_CheckAndReportStats(ULONG RequestBytes)
+static __forceinline KIRQL LcPte_RaiseToDispatch(VOID)
 {
-    _InterlockedIncrement64(&g_LcPteStats.TotalReadReqs);
-    _InterlockedIncrement64(&g_LcPteStats.PeriodReadReqs);
-    _InterlockedExchangeAdd64(&g_LcPteStats.TotalReadBytes, (LONG64)RequestBytes);
-
-    LARGE_INTEGER now;
-    KeQuerySystemTime(&now);
-
-    LONG64 lastTime = g_LcPteStats.LastReportTime;
-    if (lastTime == 0)
+    KIRQL curIrql = (KIRQL)__readcr8();
+    if (curIrql < DISPATCH_LEVEL)
     {
-        _InterlockedCompareExchange64(&g_LcPteStats.LastReportTime, now.QuadPart, 0);
-        return;
-    }
-
-    // 判定是否达到 1 秒时间窗口 (1 秒 = 10,000,000 个 100ns)
-    if ((now.QuadPart - lastTime) >= 10000000ULL)
-    {
-        if (_InterlockedCompareExchange(&g_LcPteStats.ReportingGate, 1, 0) == 0)
+        if (g_ctx.UserVar && g_ctx.UserVar->Func.KfRaiseIrql)
         {
-            LONG64 elapsed100ns = now.QuadPart - g_LcPteStats.LastReportTime;
-            if (elapsed100ns >= 10000000ULL)
-            {
-                LONG64 periodReqs = _InterlockedExchange64(&g_LcPteStats.PeriodReadReqs, 0);
-                LONG64 periodPages = _InterlockedExchange64(&g_LcPteStats.PeriodPages, 0);
-                LONG64 periodHits = _InterlockedExchange64(&g_LcPteStats.PeriodFastHits, 0);
-                LONG64 periodBytes = _InterlockedExchange64(&g_LcPteStats.PeriodBytes, 0);
-                _InterlockedExchange64(&g_LcPteStats.LastReportTime, now.QuadPart);
+            return (g_ctx.UserVar->Func.KfRaiseIrql)(DISPATCH_LEVEL);
+        }
+        __writecr8(DISPATCH_LEVEL);
+    }
+    return curIrql;
+}
 
-                // 纯 64 位整数运算换算速率（规避内核浮点寄存器风险）
-                ULONG64 qps = (periodReqs * 10000000ULL) / elapsed100ns;
-                ULONG64 pps = (periodPages * 10000000ULL) / elapsed100ns;
-                ULONG64 kbps = (periodBytes * 10000000ULL) / (elapsed100ns * 1024ULL);
-                ULONG64 mbInt = kbps / 1024ULL;
-                ULONG64 mbDec = ((kbps % 1024ULL) * 100ULL) / 1024ULL;
-
-                ULONG64 hitRateInt = (periodPages > 0) ? ((periodHits * 100ULL) / periodPages) : 100;
-
-                DbgPrint("[Perf] MemRead: %I64u req/s (%I64u pages/s) | %I64u.%02I64u MB/s | FastHit: %I64u%% | Total: %I64u reqs\n", qps,
-                         pps, mbInt, mbDec, hitRateInt, (ULONG64)g_LcPteStats.TotalReadReqs);
-            }
-            _InterlockedExchange(&g_LcPteStats.ReportingGate, 0);
+static __forceinline VOID LcPte_LowerIrql(_In_ KIRQL oldIrql)
+{
+    if (oldIrql < DISPATCH_LEVEL)
+    {
+        if (g_ctx.UserVar && g_ctx.UserVar->Func.KeLowerIrql)
+        {
+            (g_ctx.UserVar->Func.KeLowerIrql)(oldIrql);
+        }
+        else
+        {
+            __writecr8(oldIrql);
         }
     }
 }
-#endif
 
-// 斐波那契黄金分割散列函数，乘数 11400714819323198485ULL (2^64 / 1.6180339887...)
-// 彻底打散连续物理页与 2MB/4MB 周期对齐地址，消灭哈希碰撞与缓存颠簸
-static __forceinline ULONG LcPte_HashPfn(ULONG64 pfn)
+static __forceinline BOOLEAN LcPte_AcquireEngine(VOID)
 {
-    return (ULONG)(((pfn ^ (pfn >> 12)) * 11400714819323198485ULL) & (LC_PTE_SLOT_COUNT - 1));
+    if (!_InterlockedCompareExchange(&g_PteEngine.fInitialized, 0, 0))
+    {
+        return FALSE;
+    }
+    _InterlockedIncrement(&g_PteEngine.ActiveUsers);
+    if (!_InterlockedCompareExchange(&g_PteEngine.fInitialized, 0, 0))
+    {
+        _InterlockedDecrement(&g_PteEngine.ActiveUsers);
+        return FALSE;
+    }
+    return TRUE;
 }
+
+static __forceinline VOID LcPte_ReleaseEngine(VOID)
+{
+    _InterlockedDecrement(&g_PteEngine.ActiveUsers);
+}
+
+// 斐波那契黄金分割散列：取高位比特，彻底打散连续物理页与 2MB/4MB 周期对齐地址
+static __forceinline ULONG LcPte_HashPfn(_In_ ULONG64 pfn)
+{
+    return (ULONG)(((pfn ^ (pfn >> 12)) * 11400714819323198485ULL) >> (64 - g_PteEngine.SlotShift));
+}
+
+static BOOLEAN LcPte_IsValidRamRange(_In_ ULONG64 pa, _In_ ULONG64 size)
+{
+    if (size == 0 || pa == 0 || pa > (~0ULL - size))
+    {
+        return FALSE;
+    }
+
+    ULONG64 end = pa + size;
+    ULONG64 badMask = LC_PHYS_HIGH_MASK | g_PteEngine.ReservedPhyMask;
+    if (((pa | (end - 1)) & badMask) != 0)
+    {
+        return FALSE;
+    }
+
+    ULONG count = g_PteEngine.RamRangeCount;
+    if (count == 0)
+    {
+        return FALSE;
+    }
+
+    // O(log N) 二分查找最后一个 Start <= pa 的已排序物理 RAM 区间
+    ULONG lo = 0;
+    ULONG hi = count;
+    while (lo < hi)
+    {
+        ULONG mid = lo + ((hi - lo) >> 1);
+        if (g_PteEngine.RamRanges[mid].Start <= pa)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+
+    if (lo == 0)
+    {
+        return FALSE;
+    }
+
+    const LC_RAM_RANGE *r = &g_PteEngine.RamRanges[lo - 1];
+    return (pa >= r->Start && end <= r->End) ? TRUE : FALSE;
+}
+
+static VOID LcPte_BuildRamWhitelist(VOID)
+{
+    g_PteEngine.RamRangeCount = 0;
+    if (!g_ctx.UserVar)
+    {
+        return;
+    }
+
+    PPHYSICAL_MEMORY_RANGE pRanges = g_ctx.UserVar->MmPhysicalMemoryRange;
+    BOOLEAN fAllocated = FALSE;
+    if (!pRanges && g_ctx.UserVar->Func.MmGetPhysicalMemoryRanges)
+    {
+        pRanges = g_ctx.UserVar->Func.MmGetPhysicalMemoryRanges();
+        fAllocated = (pRanges != NULL);
+    }
+
+    if (!pRanges)
+    {
+        return;
+    }
+
+    ULONG count = 0;
+    for (ULONG i = 0;; i++)
+    {
+        ULONG64 base = (ULONG64)pRanges[i].BaseAddress.QuadPart;
+        ULONG64 len = (ULONG64)pRanges[i].NumberOfBytes.QuadPart;
+        if (base == 0 && len == 0)
+        {
+            break;
+        }
+        if (len == 0 || base > (~0ULL - len))
+        {
+            continue;
+        }
+        ULONG64 end = base + len;
+        if (count >= LC_MAX_RAM_RANGES)
+        {
+            break;
+        }
+
+        // 插入排序按 Start 升序插入
+        ULONG pos = count;
+        while (pos > 0 && g_PteEngine.RamRanges[pos - 1].Start > base)
+        {
+            g_PteEngine.RamRanges[pos] = g_PteEngine.RamRanges[pos - 1];
+            pos--;
+        }
+        g_PteEngine.RamRanges[pos].Start = base;
+        g_PteEngine.RamRanges[pos].End = end;
+        count++;
+    }
+
+    if (fAllocated && g_ctx.UserVar->Func.ExFreePoolWithTag)
+    {
+        g_ctx.UserVar->Func.ExFreePoolWithTag(pRanges, 0);
+    }
+
+    // 合并相邻或重叠的物理 RAM 区间
+    if (count > 1)
+    {
+        ULONG merged = 0;
+        for (ULONG i = 1; i < count; i++)
+        {
+            if (g_PteEngine.RamRanges[i].Start <= g_PteEngine.RamRanges[merged].End)
+            {
+                if (g_PteEngine.RamRanges[i].End > g_PteEngine.RamRanges[merged].End)
+                {
+                    g_PteEngine.RamRanges[merged].End = g_PteEngine.RamRanges[i].End;
+                }
+            }
+            else
+            {
+                merged++;
+                g_PteEngine.RamRanges[merged] = g_PteEngine.RamRanges[i];
+            }
+        }
+        count = merged + 1;
+    }
+
+    g_PteEngine.RamRangeCount = count;
+}
+
 static ULONG64 _ScanPteBase(VOID)
 {
-    // 方法 1 (首选)：ACE 函数 96 (sub_140031EF0) 动态 PML4 自引用槽位扫描
-    // 兼容 Windows 10/11 全版本 KASLR 随机化页表基址，基于纯硬件页表结构，无特征码失效风险
+    // 方法 1 (首选)：动态 PML4 自引用槽位扫描
     __try
     {
         ULONG64 cr3 = __readcr3();
         PHYSICAL_ADDRESS pml4Phys;
-        pml4Phys.QuadPart = (LONGLONG)(cr3 & 0xFFFFFFFFFFFFF000ULL);
+        pml4Phys.QuadPart = (LONGLONG)(cr3 & 0x0000FFFFFFFFF000ULL);
         PULONG64 pml4Virt = (PULONG64)((g_ctx.UserVar && g_ctx.UserVar->Func.MmGetVirtualForPhysical)
                                            ? g_ctx.UserVar->Func.MmGetVirtualForPhysical(pml4Phys)
                                            : NULL);
         if (pml4Virt)
         {
-            ULONG64 selfPfn = (ULONG64)pml4Phys.QuadPart & 0xFFFFFFFFF000ULL;
-            // 遍历 PML4 高 256 个内核条目 (256 ~ 511)
+            ULONG64 selfPfn = (ULONG64)pml4Phys.QuadPart & 0x0000FFFFFFFFF000ULL;
             for (ULONG slot = 256; slot < 512; slot++)
             {
-                if ((pml4Virt[slot] & 0xFFFFFFFFF000ULL) == selfPfn)
+                ULONG64 entry = pml4Virt[slot];
+                if ((entry & 1ULL) && (entry & 0x0000FFFFFFFFF000ULL) == selfPfn)
                 {
-                    // 命中自引用槽位！推导 PTE 虚拟基地址 (PteBase)
-                    // 公式：((slot + 0x1FFFE00ULL) << 39)，其中 0x1FFFE00LL = 33553920LL
                     ULONG64 candidate = ((ULONG64)slot + 0x1FFFE00ULL) << 39;
                     if ((candidate >> 48) == 0xFFFF)
                     {
-                        DBG("LcPteEngine: Located PteBase via ACE PML4 Self-Ref Slot [%lu] -> 0x%016llX", slot, candidate);
+                        DBG("LcPteEngine: Located PteBase via PML4 Self-Ref Slot [%lu] -> 0x%016llX", slot, candidate);
                         return candidate;
                     }
                 }
             }
         }
     }
-
     __except (EXCEPTION_EXECUTE_HANDLER)
     {
-        // 捕获异常，继续回退到备用方法
     }
 
-    // 方法 2 (备用)：从内核导出函数 MmGetVirtualForPhysical 提取动态重定位修补的 PteBase
-    // 指令特征：movabs rdx, <PteBase>; shl rdx, 0x19 (48 BA <8 bytes> 48 C1 E2 19)
+    // 方法 2 (备用)：从 MmGetVirtualForPhysical 提取动态重定位修补的 PteBase
     PUCHAR pMmGVP =
         (PUCHAR)((g_ctx.UserVar && g_ctx.UserVar->Func.MmGetVirtualForPhysical) ? (PVOID)g_ctx.UserVar->Func.MmGetVirtualForPhysical
                                                                                 : NULL);
@@ -206,35 +313,45 @@ static ULONG64 _ScanPteBase(VOID)
     {
         __try
         {
-            for (ULONG i = 0; i < 48; i++)
+            BOOLEAN bValidRange = (g_ctx.UserVar && g_ctx.UserVar->Func.MmIsAddressValid)
+                                      ? (g_ctx.UserVar->Func.MmIsAddressValid(pMmGVP) &&
+                                         g_ctx.UserVar->Func.MmIsAddressValid(pMmGVP + 61))
+                                      : FALSE;
+            if (bValidRange)
             {
-                if (pMmGVP[i] == 0x48 && pMmGVP[i + 1] == 0xBA && pMmGVP[i + 10] == 0x48 && pMmGVP[i + 11] == 0xC1 &&
-                    pMmGVP[i + 12] == 0xE2 && pMmGVP[i + 13] == 0x19)
+                for (ULONG i = 0; i < 48; i++)
                 {
-                    ULONG64 candidate = *(PULONG64)(pMmGVP + i + 2);
-                    if ((candidate >> 48) == 0xFFFF)
+                    if (pMmGVP[i] == 0x48 && pMmGVP[i + 1] == 0xBA && pMmGVP[i + 10] == 0x48 && pMmGVP[i + 11] == 0xC1 &&
+                        pMmGVP[i + 12] == 0xE2 && pMmGVP[i + 13] == 0x19)
                     {
-                        DBG("LcPteEngine: Located PteBase via MmGetVirtualForPhysical+0x%X -> 0x%016llX", i + 2, candidate);
-                        return candidate;
+                        ULONG64 candidate = *(PULONG64)(pMmGVP + i + 2);
+                        if ((candidate >> 48) == 0xFFFF && (candidate & 0x0000007FFFFFFFFFULL) == 0)
+                        {
+                            DBG("LcPteEngine: Located PteBase via MmGetVirtualForPhysical+0x%X -> 0x%016llX", i + 2, candidate);
+                            return candidate;
+                        }
+                    }
+                }
+
+                // 校验 +0x22 边界及 512GB 对齐特征
+                if (g_ctx.UserVar->Func.MmIsAddressValid(pMmGVP + 0x22) &&
+                    g_ctx.UserVar->Func.MmIsAddressValid(pMmGVP + 0x29))
+                {
+                    ULONG64 candidate22 = *(PULONG64)(pMmGVP + 0x22);
+                    if ((candidate22 >> 48) == 0xFFFF && (candidate22 & 0x0000007FFFFFFFFFULL) == 0)
+                    {
+                        DBG("LcPteEngine: Located PteBase via MmGetVirtualForPhysical direct +0x22 -> 0x%016llX", candidate22);
+                        return candidate22;
                     }
                 }
             }
-
-            // 直接校验偏移 +0x22 处（标准 Windows 10/11 编译偏移）
-            ULONG64 candidate22 = *(PULONG64)(pMmGVP + 0x22);
-            if ((candidate22 >> 48) == 0xFFFF)
-            {
-                DBG("LcPteEngine: Located PteBase via MmGetVirtualForPhysical direct +0x22 -> 0x%016llX", candidate22);
-                return candidate22;
-            }
         }
-
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
         }
     }
 
-    // 方法 3 (历史低版本兜底，Win10 1607 之前未随机化固定基址)
+    // 方法 3 (历史低版本兜底)
     return 0xFFFFF68000000000ULL;
 }
 
@@ -257,20 +374,50 @@ typedef struct _LC_VA_TLB_SLOT
 {
     volatile LONG Seq;
     volatile LONG WriteLock;
-    ULONG64 Cr3;
-    ULONG64 TagVpn;
-    ULONG64 TargetPa;
-    ULONG64 ExpireTick;
+    volatile ULONG64 Cr3;
+    volatile ULONG64 TagVpn;
+    volatile ULONG64 TargetPa;
+    volatile ULONG64 ExpireTick;
 } LC_VA_TLB_SLOT;
+
+typedef struct DECLSPEC_CACHEALIGN _LC_VA_CPU_STATS
+{
+    ULONG64 L1Hits;
+    ULONG64 L2Hits;
+    ULONG64 Walks;
+} LC_VA_CPU_STATS;
 
 static LC_VA_TLB_SLOT g_VaL1Cache[LC_L1_SET_COUNT][LC_VA_WAYS] = {};
 static LC_VA_TLB_SLOT g_VaL2Cache[LC_L2_SET_COUNT][LC_VA_WAYS] = {};
-static volatile LONG g_VaL1Rr = 0;
-static volatile LONG g_VaL2Rr = 0;
+static LC_VA_CPU_STATS g_VaCpuStats[LC_PTE_MAX_CPUS] = {};
 static BOOLEAN g_VaCacheEnabled = FALSE;
-static volatile LONG64 g_VaStatL1Hits = 0;
-static volatile LONG64 g_VaStatL2Hits = 0;
-static volatile LONG64 g_VaStatWalks = 0;
+
+static __forceinline VOID LcVaStatIncL1(VOID)
+{
+    ULONG cpu = LcPte_GetCurrentCpuIndex();
+    if (cpu < LC_PTE_MAX_CPUS)
+    {
+        g_VaCpuStats[cpu].L1Hits++;
+    }
+}
+
+static __forceinline VOID LcVaStatIncL2(VOID)
+{
+    ULONG cpu = LcPte_GetCurrentCpuIndex();
+    if (cpu < LC_PTE_MAX_CPUS)
+    {
+        g_VaCpuStats[cpu].L2Hits++;
+    }
+}
+
+static __forceinline VOID LcVaStatIncWalk(VOID)
+{
+    ULONG cpu = LcPte_GetCurrentCpuIndex();
+    if (cpu < LC_PTE_MAX_CPUS)
+    {
+        g_VaCpuStats[cpu].Walks++;
+    }
+}
 
 static __forceinline ULONG64 LcReadInterruptTime100ns(VOID)
 {
@@ -278,7 +425,9 @@ static __forceinline ULONG64 LcReadInterruptTime100ns(VOID)
     for (;;)
     {
         ULONG h1 = p[1];
+        _ReadBarrier();
         ULONG lo = p[0];
+        _ReadBarrier();
         ULONG h2 = p[2];
         if (h1 == h2)
         {
@@ -316,7 +465,7 @@ static BOOLEAN LcVaLookup(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULONG S
     return FALSE;
 }
 
-static VOID LcVaInsert(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ volatile LONG *pRr, _In_ ULONG SetIdx,
+static VOID LcVaInsert(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULONG SetIdx,
                        _In_ ULONG64 Cr3, _In_ ULONG64 TagVpn, _In_ ULONG64 TargetPa, _In_ ULONG64 ExpireTick)
 {
     if (!TargetPa || !Cr3)
@@ -337,13 +486,22 @@ static VOID LcVaInsert(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ volatile L
     }
     if (pick == LC_VA_WAYS)
     {
-        pick = (ULONG)(_InterlockedIncrement(pRr) & 1);
+        // 本地零竞争替换选择，消除跨核原子计数器乒乓
+        pick = (ULONG)((__rdtsc() ^ (ULONG64)SetIdx ^ (ULONG64)LcPte_GetCurrentCpuIndex()) & 1ULL);
     }
 
     LC_VA_TLB_SLOT *slot = &Table[SetIdx][pick];
     // 非阻塞 TryLock: 冲突时直接跳过回填，绝不阻塞高并发读通道
     if (_InterlockedCompareExchange(&slot->WriteLock, 1, 0) != 0)
         return;
+
+    // 持锁后复查另一 way，防止并发回填产生 2-way 重复项
+    ULONG other = pick ^ 1U;
+    if (Table[SetIdx][other].Cr3 == Cr3 && Table[SetIdx][other].TagVpn == TagVpn)
+    {
+        _InterlockedExchange(&slot->WriteLock, 0);
+        return;
+    }
 
     _InterlockedIncrement(&slot->Seq);
     _ReadWriteBarrier();
@@ -356,6 +514,19 @@ static VOID LcVaInsert(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ volatile L
     _InterlockedExchange(&slot->WriteLock, 0);
 }
 
+static __forceinline BOOLEAN LcVaAcquireWriteLockBounded(_Inout_ volatile LONG *pLock)
+{
+    for (ULONG spin = 0; spin < 4096U; spin++)
+    {
+        if (_InterlockedCompareExchange(pLock, 1, 0) == 0)
+        {
+            return TRUE;
+        }
+        _mm_pause();
+    }
+    return FALSE;
+}
+
 static VOID LcVaInvalidateKey(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULONG SetIdx, _In_ ULONG64 Cr3,
                               _In_ ULONG64 TagVpn)
 {
@@ -364,15 +535,18 @@ static VOID LcVaInvalidateKey(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULO
         LC_VA_TLB_SLOT *slot = &Table[SetIdx][w];
         if (slot->Cr3 == Cr3 && slot->TagVpn == TagVpn)
         {
-            if (_InterlockedCompareExchange(&slot->WriteLock, 1, 0) == 0)
+            if (LcVaAcquireWriteLockBounded(&slot->WriteLock))
             {
-                _InterlockedIncrement(&slot->Seq);
-                _ReadWriteBarrier();
-                slot->Cr3 = 0;
-                slot->TargetPa = 0;
-                slot->ExpireTick = 0;
-                _ReadWriteBarrier();
-                _InterlockedIncrement(&slot->Seq);
+                if (slot->Cr3 == Cr3 && slot->TagVpn == TagVpn)
+                {
+                    _InterlockedIncrement(&slot->Seq);
+                    _ReadWriteBarrier();
+                    slot->Cr3 = 0;
+                    slot->TargetPa = 0;
+                    slot->ExpireTick = 0;
+                    _ReadWriteBarrier();
+                    _InterlockedIncrement(&slot->Seq);
+                }
                 _InterlockedExchange(&slot->WriteLock, 0);
             }
         }
@@ -381,6 +555,7 @@ static VOID LcVaInvalidateKey(_In_ LC_VA_TLB_SLOT (*Table)[LC_VA_WAYS], _In_ ULO
 
 VOID LcInvalidateCr3Cache(_In_ ULONG64 Cr3)
 {
+    Cr3 &= 0x0000FFFFFFFFF000ULL;
     if (!g_VaCacheEnabled || !Cr3)
         return;
 
@@ -389,12 +564,18 @@ VOID LcInvalidateCr3Cache(_In_ ULONG64 Cr3)
         for (ULONG w = 0; w < LC_VA_WAYS; w++)
         {
             LC_VA_TLB_SLOT *slot = &g_VaL1Cache[s][w];
-            if (slot->Cr3 == Cr3 && _InterlockedCompareExchange(&slot->WriteLock, 1, 0) == 0)
+            if (slot->Cr3 == Cr3 && LcVaAcquireWriteLockBounded(&slot->WriteLock))
             {
-                _InterlockedIncrement(&slot->Seq);
-                slot->Cr3 = 0;
-                slot->TargetPa = 0;
-                _InterlockedIncrement(&slot->Seq);
+                if (slot->Cr3 == Cr3)
+                {
+                    _InterlockedIncrement(&slot->Seq);
+                    _ReadWriteBarrier();
+                    slot->Cr3 = 0;
+                    slot->TargetPa = 0;
+                    slot->ExpireTick = 0;
+                    _ReadWriteBarrier();
+                    _InterlockedIncrement(&slot->Seq);
+                }
                 _InterlockedExchange(&slot->WriteLock, 0);
             }
         }
@@ -404,12 +585,18 @@ VOID LcInvalidateCr3Cache(_In_ ULONG64 Cr3)
         for (ULONG w = 0; w < LC_VA_WAYS; w++)
         {
             LC_VA_TLB_SLOT *slot = &g_VaL2Cache[s][w];
-            if (slot->Cr3 == Cr3 && _InterlockedCompareExchange(&slot->WriteLock, 1, 0) == 0)
+            if (slot->Cr3 == Cr3 && LcVaAcquireWriteLockBounded(&slot->WriteLock))
             {
-                _InterlockedIncrement(&slot->Seq);
-                slot->Cr3 = 0;
-                slot->TargetPa = 0;
-                _InterlockedIncrement(&slot->Seq);
+                if (slot->Cr3 == Cr3)
+                {
+                    _InterlockedIncrement(&slot->Seq);
+                    _ReadWriteBarrier();
+                    slot->Cr3 = 0;
+                    slot->TargetPa = 0;
+                    slot->ExpireTick = 0;
+                    _ReadWriteBarrier();
+                    _InterlockedIncrement(&slot->Seq);
+                }
                 _InterlockedExchange(&slot->WriteLock, 0);
             }
         }
@@ -418,18 +605,26 @@ VOID LcInvalidateCr3Cache(_In_ ULONG64 Cr3)
 
 VOID LcGetCacheStats(_Out_opt_ PULONG64 pL1Hits, _Out_opt_ PULONG64 pL2Hits, _Out_opt_ PULONG64 pWalks)
 {
+    ULONG64 l1 = 0, l2 = 0, walks = 0;
+    for (ULONG c = 0; c < LC_PTE_MAX_CPUS; c++)
+    {
+        l1 += g_VaCpuStats[c].L1Hits;
+        l2 += g_VaCpuStats[c].L2Hits;
+        walks += g_VaCpuStats[c].Walks;
+    }
     if (pL1Hits)
-        *pL1Hits = (ULONG64)_InterlockedCompareExchange64(&g_VaStatL1Hits, 0, 0);
+        *pL1Hits = l1;
     if (pL2Hits)
-        *pL2Hits = (ULONG64)_InterlockedCompareExchange64(&g_VaStatL2Hits, 0, 0);
+        *pL2Hits = l2;
     if (pWalks)
-        *pWalks = (ULONG64)_InterlockedCompareExchange64(&g_VaStatWalks, 0, 0);
+        *pWalks = walks;
 }
 
 static NTSTATUS LcPteEngine_Init(VOID)
 {
-    if (g_PteEngine.fInitialized)
+    if (_InterlockedCompareExchange(&g_PteEngine.fInitialized, 0, 0) != 0)
         return STATUS_SUCCESS;
+
     g_PteEngine.PteBase = _ScanPteBase();
     if (!g_PteEngine.PteBase)
     {
@@ -444,7 +639,54 @@ static NTSTATUS LcPteEngine_Init(VOID)
         return STATUS_NOT_FOUND;
     }
 
-    SIZE_T totalBytes = LC_PTE_SLOT_COUNT * PAGE_SIZE;
+    // 读取 CPU 真实物理地址位宽 (CPUID 0x80000008 EAX[7:0])，收敛在 [36..48] 之间
+    int cpuInfo[4] = {0};
+    __cpuid(cpuInfo, (int)0x80000008);
+    ULONG maxPhyBits = (ULONG)(cpuInfo[0] & 0xFF);
+    if (maxPhyBits < 36 || maxPhyBits > 48)
+    {
+        maxPhyBits = 48;
+    }
+    g_PteEngine.MaxPhyAddrMask = (maxPhyBits >= 64) ? ~0ULL : ((1ULL << maxPhyBits) - 1ULL);
+    g_PteEngine.ReservedPhyMask = (~g_PteEngine.MaxPhyAddrMask) & (~LC_PHYS_HIGH_MASK);
+    g_PteEngine.PhysPageMask = g_PteEngine.MaxPhyAddrMask & ~0xFFFULL;
+
+    // 计算逻辑核数与 Per-CPU 零锁窗口大小 (总预算 4096 槽，每核取 2 的幂且 >= 32)
+    ULONG cpuCount = (g_ctx.UserVar->Func.KeQueryActiveProcessorCount)
+                         ? g_ctx.UserVar->Func.KeQueryActiveProcessorCount(NULL)
+                         : SharedUserData->ActiveProcessorCount;
+    if (cpuCount == 0)
+    {
+        cpuCount = 1;
+    }
+    if (cpuCount > LC_PTE_MAX_CPUS)
+    {
+        cpuCount = LC_PTE_MAX_CPUS;
+    }
+
+    ULONG maxSlotsPerCpu = LC_PTE_SLOT_COUNT / cpuCount;
+    ULONG slotsPerCpu = LC_PTE_MIN_SLOTS_CPU;
+    ULONG slotShift = 5; // 2^5 = 32
+    while ((slotsPerCpu << 1) <= maxSlotsPerCpu && (slotsPerCpu << 1) <= LC_PTE_SLOT_COUNT)
+    {
+        slotsPerCpu <<= 1;
+        slotShift++;
+    }
+    ULONG totalSlots = cpuCount * slotsPerCpu;
+    if (totalSlots > LC_PTE_SLOT_COUNT)
+    {
+        totalSlots = LC_PTE_SLOT_COUNT;
+    }
+
+    g_PteEngine.CpuCount = cpuCount;
+    g_PteEngine.SlotsPerCpu = slotsPerCpu;
+    g_PteEngine.SlotShift = slotShift;
+    g_PteEngine.TotalSlots = totalSlots;
+    g_PteEngine.ActiveUsers = 0;
+
+    LcPte_BuildRamWhitelist();
+
+    SIZE_T totalBytes = (SIZE_T)totalSlots * PAGE_SIZE;
     // 使用 'Mmdl' 伪装为系统合法 MDL 内存映射 Tag，规避 BigPool 审计
     g_pReservedSystemVa = g_ctx.UserVar->Func.MmAllocateMappingAddress(totalBytes, 'Mmdl');
     if (!g_pReservedSystemVa)
@@ -453,44 +695,49 @@ static NTSTATUS LcPteEngine_Init(VOID)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    for (INT i = 0; i < LC_PTE_SLOT_COUNT; i++)
+    for (ULONG i = 0; i < totalSlots; i++)
     {
         PLC_PTE_SLOT slot = &g_PteEngine.Slots[i];
-        slot->pMappedPage = (PUCHAR)g_pReservedSystemVa + (i * PAGE_SIZE);
+        slot->pMappedPage = (PUCHAR)g_pReservedSystemVa + ((SIZE_T)i * PAGE_SIZE);
         slot->pPteVa = (ULONG64 *)(g_PteEngine.PteBase + (((ULONG64)slot->pMappedPage >> 9) & 0x7FFFFFFFF8ULL));
         slot->OriginalPte = *slot->pPteVa;
         slot->CachedPfn = LC_PTE_INVALID_PFN;
-        slot->TlbValidMask = 0;
-        slot->isWritable = 0;
-        slot->Lock = 0;
-        slot->Sequence = 0;
     }
 
     if (g_ctx.UserVar->Func.RtlZeroMemory)
     {
         g_ctx.UserVar->Func.RtlZeroMemory(g_VaL1Cache, sizeof(g_VaL1Cache));
         g_ctx.UserVar->Func.RtlZeroMemory(g_VaL2Cache, sizeof(g_VaL2Cache));
+        g_ctx.UserVar->Func.RtlZeroMemory(g_VaCpuStats, sizeof(g_VaCpuStats));
     }
-    g_VaStatL1Hits = 0;
-    g_VaStatL2Hits = 0;
-    g_VaStatWalks = 0;
     g_VaCacheEnabled = (g_ctx.UserVar->Func.MmIsAddressValid &&
                         g_ctx.UserVar->Func.MmIsAddressValid((PVOID)0xFFFFF78000000008ULL))
                            ? TRUE
                            : FALSE;
 
-    g_PteEngine.fInitialized = TRUE;
-    DBG("[+] LcPteEngine: Successfully initialized %d slots via System PTEs (BaseVa=%p, VaCache=%d)",
-        LC_PTE_SLOT_COUNT, g_pReservedSystemVa, (int)g_VaCacheEnabled);
+    _ReadWriteBarrier();
+    _InterlockedExchange(&g_PteEngine.fInitialized, 1);
+    DBG("[+] LcPteEngine: Per-CPU PTE initialized (%lu CPUs x %lu slots = %lu, BaseVa=%p, VaCache=%d)",
+        cpuCount, slotsPerCpu, totalSlots, g_pReservedSystemVa, (int)g_VaCacheEnabled);
     return STATUS_SUCCESS;
 }
 
 static VOID LcPteEngine_Cleanup(VOID)
 {
-    if (!g_PteEngine.fInitialized)
+    if (_InterlockedExchange(&g_PteEngine.fInitialized, 0) == 0)
         return;
 
     g_VaCacheEnabled = FALSE;
+    // 有界自旋等待所有活跃读者/写者排空
+    for (ULONG wait = 0; wait < 2000000U; wait++)
+    {
+        if (_InterlockedCompareExchange(&g_PteEngine.ActiveUsers, 0, 0) == 0)
+        {
+            break;
+        }
+        _mm_pause();
+    }
+
     for (ULONG s = 0; s < LC_L1_SET_COUNT; s++)
     {
         for (ULONG w = 0; w < LC_VA_WAYS; w++)
@@ -507,7 +754,13 @@ static VOID LcPteEngine_Cleanup(VOID)
             g_VaL2Cache[s][w].TargetPa = 0;
         }
     }
-    for (INT i = 0; i < LC_PTE_SLOT_COUNT; i++)
+
+    ULONG totalSlots = g_PteEngine.TotalSlots;
+    if (totalSlots > LC_PTE_SLOT_COUNT)
+    {
+        totalSlots = LC_PTE_SLOT_COUNT;
+    }
+    for (ULONG i = 0; i < totalSlots; i++)
     {
         PLC_PTE_SLOT slot = &g_PteEngine.Slots[i];
         if (slot->pMappedPage && slot->pPteVa)
@@ -519,10 +772,6 @@ static VOID LcPteEngine_Cleanup(VOID)
         slot->pMappedPage = NULL;
         slot->pPteVa = NULL;
         slot->CachedPfn = LC_PTE_INVALID_PFN;
-        slot->TlbValidMask = 0;
-        slot->isWritable = 0;
-        slot->Lock = 0;
-        slot->Sequence = 0;
     }
 
     if (g_pReservedSystemVa && g_ctx.UserVar && g_ctx.UserVar->Func.MmFreeMappingAddress)
@@ -531,211 +780,187 @@ static VOID LcPteEngine_Cleanup(VOID)
         g_pReservedSystemVa = NULL;
     }
 
-    g_PteEngine.fInitialized = FALSE;
+    g_PteEngine.TotalSlots = 0;
+    g_PteEngine.RamRangeCount = 0;
     DBG("LcPteEngine: Cleaned up");
+}
+
+static __forceinline VOID LcPte_CopySmallRead(_Out_writes_bytes_(Size) PUCHAR Dst, _In_reads_bytes_(Size) const UCHAR *Src,
+                                              _In_ ULONG Size)
+{
+    switch (Size)
+    {
+    case 8:
+        *(ULONG64 UNALIGNED *)Dst = *(const volatile ULONG64 UNALIGNED *)Src;
+        return;
+    case 4:
+        *(ULONG UNALIGNED *)Dst = *(const volatile ULONG UNALIGNED *)Src;
+        return;
+    case 2:
+        *(USHORT UNALIGNED *)Dst = *(const volatile USHORT UNALIGNED *)Src;
+        return;
+    case 1:
+        *Dst = *(const volatile UCHAR *)Src;
+        return;
+    default:
+        __movsb(Dst, Src, Size);
+        return;
+    }
+}
+
+static __forceinline VOID LcPte_CopySmallWrite(_Out_writes_bytes_(Size) PUCHAR Dst, _In_reads_bytes_(Size) const UCHAR *Src,
+                                               _In_ ULONG Size)
+{
+    switch (Size)
+    {
+    case 8:
+        *(volatile ULONG64 UNALIGNED *)Dst = *(const ULONG64 UNALIGNED *)Src;
+        return;
+    case 4:
+        *(volatile ULONG UNALIGNED *)Dst = *(const ULONG UNALIGNED *)Src;
+        return;
+    case 2:
+        *(volatile USHORT UNALIGNED *)Dst = *(const USHORT UNALIGNED *)Src;
+        return;
+    case 1:
+        *(volatile UCHAR *)Dst = *Src;
+        return;
+    default:
+        __movsb(Dst, Src, Size);
+        return;
+    }
+}
+
+// 前提：已调用 LcPte_AcquireEngine() 且当前运行在 DISPATCH_LEVEL (禁止切核与 DPC 抢占)
+static BOOLEAN LcPte_CopyPhysicalAtDispatch(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _In_ ULONG Size, _In_ BOOLEAN fWrite)
+{
+    if (!Buffer || Size == 0 || (((PhysAddr & 0xFFFULL) + Size) > PAGE_SIZE))
+    {
+        return FALSE;
+    }
+    if (!LcPte_IsValidRamRange(PhysAddr, Size))
+    {
+        return FALSE;
+    }
+
+    ULONG cpu = LcPte_GetCurrentCpuIndex();
+    if (cpu >= g_PteEngine.CpuCount)
+    {
+        return FALSE;
+    }
+
+    ULONG64 targetPfn = (PhysAddr & g_PteEngine.PhysPageMask) >> 12;
+    ULONG slotIndex = (cpu * g_PteEngine.SlotsPerCpu) + LcPte_HashPfn(targetPfn);
+    PLC_PTE_SLOT slot = &g_PteEngine.Slots[slotIndex];
+    PUCHAR pTarget = (PUCHAR)slot->pMappedPage + (PhysAddr & 0xFFFULL);
+    ULONG64 pagePhys = PhysAddr & g_PteEngine.PhysPageMask;
+
+    if (!fWrite)
+    {
+        if (slot->CachedPfn != targetPfn)
+        {
+            *slot->pPteVa = pagePhys | LC_PTE_FLAGS_READ;
+            __invlpg(slot->pMappedPage);
+            slot->CachedPfn = targetPfn;
+        }
+        LcPte_CopySmallRead((PUCHAR)Buffer, pTarget, Size);
+    }
+    else
+    {
+        *slot->pPteVa = pagePhys | LC_PTE_FLAGS_WRITE;
+        __invlpg(slot->pMappedPage);
+        slot->CachedPfn = targetPfn;
+        LcPte_CopySmallWrite(pTarget, (const UCHAR *)Buffer, Size);
+        // 写后立即降回只读权限，严守 ADR-0004 读写权限分离
+        *slot->pPteVa = pagePhys | LC_PTE_FLAGS_READ;
+        __invlpg(slot->pMappedPage);
+    }
+
+    return TRUE;
 }
 
 static BOOLEAN LcPte_CopyPhysical(_In_ ULONG64 PhysAddr, _Inout_ PVOID Buffer, _In_ ULONG Size, _In_ BOOLEAN fWrite)
 {
-    // 防御性校验：空指针、零尺寸、以及跨 4KB 物理页边界越界访问保护
-    if (!g_PteEngine.fInitialized || !Buffer || Size == 0 || (((PhysAddr & 0xFFFULL) + Size) > PAGE_SIZE))
+    if (!LcPte_AcquireEngine())
     {
         return FALSE;
     }
+    KIRQL oldIrql = LcPte_RaiseToDispatch();
+    BOOLEAN ok = LcPte_CopyPhysicalAtDispatch(PhysAddr, Buffer, Size, fWrite);
+    LcPte_LowerIrql(oldIrql);
+    LcPte_ReleaseEngine();
+    return ok;
+}
 
-    // 硬件级物理地址防御：MAXPHYADDR 严格受限于 48 位 (0x0000FFFFFFFFFFFFULL)
-    // 严禁包含任何 CPU 体系结构保留位 (Bits 48-62)，防范触发 BugCheck 0x1A (0x61941 PAGE_TABLE_RESERVED_BITS_SET)
-    if ((PhysAddr & 0x7FFF000000000000ULL) != 0 || PhysAddr == 0)
-    {
-        return FALSE;
-    }
-
-    ULONG64 targetPfn = (PhysAddr & 0x0000FFFFFFFFF000ULL) >> 12;
-    ULONG slotIndex = LcPte_HashPfn(targetPfn);
-    PLC_PTE_SLOT slot = &g_PteEngine.Slots[slotIndex];
-
-    // ========================================================================
-    // 快路径 (Fast-Path)：基于 Sequence Lock + 跨核 TLB 有效位图的并发无锁直读
-    // 1. 无需排他获取 slot->Lock，允许同核/已刷 TLB 核心同时直读同一物理页
-    // 2. 只有在 Sequence 为偶数、CachedPfn 匹配且当前 CPU 核本地 TLB 已刷新当前映射时放行
-    // 3. 读取前后校验 Sequence、CachedPfn 与起止核心本地 TLB 有效性，阻断换页覆盖及跨核脏读
-    // ========================================================================
-    if (!fWrite)
-    {
-        LONG seq1 = slot->Sequence;
-        _ReadWriteBarrier(); // 编译器屏障：阻断指令乱序，确保读取 sequence 发生在内存拷贝之前
-        LONG64 startCpuBit = LcPte_GetCurrentCpuBit();
-        if ((seq1 & 1) == 0 && slot->CachedPfn == targetPfn && (slot->TlbValidMask & startCpuBit) != 0)
-        {
-            PUCHAR pTarget = (PUCHAR)slot->pMappedPage + (PhysAddr & 0xFFFULL);
-            BOOLEAN fFastSuccess = FALSE;
-            __try
-            {
-                __movsb((PUCHAR)Buffer, pTarget, Size);
-                fFastSuccess = TRUE;
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                fFastSuccess = FALSE;
-            }
-
-            _ReadWriteBarrier(); // 编译器屏障：确保内存拷贝完成后再比对版本序列号与当前核心 TLB 状态
-            LONG64 endCpuBit = LcPte_GetCurrentCpuBit();
-            // 二次校验版本序列号、PFN 与当前核心 TLB 位：确保读取全程未换页且未迁入未刷新 TLB 的核心
-            if (fFastSuccess && slot->Sequence == seq1 && slot->CachedPfn == targetPfn && (slot->TlbValidMask & endCpuBit) != 0)
-            {
-#if LC_ENABLE_READ_STATS
-                LcPte_RecordReadStat(Size, TRUE);
-#endif
-                return TRUE;
-            }
-        }
-    }
-
-    // ========================================================================
-    // 慢路径 (Slow-Path)：Cache Miss、并发换页争用或跨核首次命中补刷本地 TLB
-    // 获取该 Slot 专属自旋锁，采用轻量阶梯式退避 (Ladder Backoff)，杜绝微架构长时间卡顿
-    // ========================================================================
-    ULONG spinCount = 0;
-    while (_InterlockedCompareExchange(&slot->Lock, 1, 0) != 0)
-    {
-        if (spinCount < 32)
-        {
-            _mm_pause();
-        }
-        else if (spinCount < 128)
-        {
-            for (int p = 0; p < 4; p++)
-            {
-                _mm_pause();
-            }
-        }
-        else
-        {
-            YieldProcessor();
-        }
-
-        if (++spinCount > 4000)
-        {
-            // 超时直接返回失败，严禁调用 DBG()，彻底杜绝全局 DbgPrint 自旋锁风暴
-            return FALSE;
-        }
-    }
-
-    // 二次确认：在自旋争用期间已有并发线程完成了目标 PFN 的映射
-    BOOLEAN needRemap = (slot->CachedPfn != targetPfn);
-    if (fWrite && !slot->isWritable)
-    {
-        needRemap = TRUE;
-    }
-
-    if (needRemap)
-    {
-        // 核心序列锁机制：先递增 Sequence 使其变奇数，宣告快路径此槽正在换页，禁止采用
-        _InterlockedIncrement(&slot->Sequence);
-
-        // 已持有排他锁且 Sequence 为奇数，快路径已完全阻断：用普通写 + 编译器屏障替代冗余 LOCK 总线锁
-        slot->CachedPfn = LC_PTE_INVALID_PFN;
-        slot->TlbValidMask = 0;
-        _ReadWriteBarrier();
-
-        // 强制开启 Bit 63 NX (No-Execute，防 W+X 违规与 ACE 扫描)
-        // 读操作严格赋予只读权限 (RW=0)，无 Global 标志防多核 TLB 永久残留
-        // 严格屏蔽任何超出 48 位物理页框范围的高位保留位 (Bits 48-62)
-        ULONG64 flags = fWrite ? LC_PTE_FLAGS_WRITE : LC_PTE_FLAGS_READ;
-        ULONG64 newPte = (PhysAddr & 0x0000FFFFFFFFF000ULL) | flags;
-
-        *slot->pPteVa = newPte;
-        __invlpg(slot->pMappedPage); // 刷新当前 CPU 核心的 TLB
-        slot->isWritable = fWrite ? 1 : 0;
-
-        // 先写入当前已刷新核心的 TLB 位与 CachedPfn，最后由原子递增 Sequence 为偶数统一 Release 发布
-        slot->TlbValidMask = LcPte_GetCurrentCpuBit();
-        slot->CachedPfn = targetPfn;
-        _ReadWriteBarrier();
-
-        // 递增 Sequence 恢复为偶数，宣告换页完毕，快路径重新放行并发直读
-        _InterlockedIncrement(&slot->Sequence);
-    }
-    else
-    {
-        // 槽位 PFN 已匹配，但当前逻辑核可能从未刷新过该虚址对应的本地硬件 TLB
-        LONG64 curCpuBit = LcPte_GetCurrentCpuBit();
-        if ((slot->TlbValidMask & curCpuBit) == 0)
-        {
-            __invlpg(slot->pMappedPage);
-            _InterlockedOr64(&slot->TlbValidMask, curCpuBit);
-        }
-    }
-
-    PUCHAR pTarget = (PUCHAR)slot->pMappedPage + (PhysAddr & 0xFFFULL);
-    BOOLEAN fSuccess = FALSE;
-    __try
-    {
-        if (!fWrite)
-        {
-            __movsb((PUCHAR)Buffer, pTarget, Size);
-            _ReadWriteBarrier();
-            // 防范 PASSIVE_LEVEL 下拷贝途中发生罕见跨核调度迁移至未刷新 TLB 的核
-            LONG64 postCpuBit = LcPte_GetCurrentCpuBit();
-            if ((slot->TlbValidMask & postCpuBit) == 0)
-            {
-                __invlpg(slot->pMappedPage);
-                _InterlockedOr64(&slot->TlbValidMask, postCpuBit);
-                __movsb((PUCHAR)Buffer, pTarget, Size);
-            }
-        }
-        else
-        {
-            __movsb(pTarget, (PUCHAR)Buffer, Size);
-        }
-        fSuccess = TRUE;
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        fSuccess = FALSE;
-    }
-
-    // 释放槽位排他锁。保持该物理页驻留缓存，供后续高频命中！
-    _InterlockedExchange(&slot->Lock, 0);
-
-#if LC_ENABLE_READ_STATS
-    if (fSuccess && !fWrite)
-    {
-        LcPte_RecordReadStat(Size, FALSE);
-    }
-#endif
-
-    return fSuccess;
+static __forceinline BOOLEAN LcPte_ReadQword(_In_ ULONG64 PhysAddr, _Out_ PULONG64 pValue)
+{
+    return LcPte_CopyPhysical(PhysAddr, pValue, sizeof(ULONG64), FALSE);
 }
 
 ULONG LcPte_ReadPhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, ULONG count)
 {
-    if (!buf || count == 0)
+    if (!buf || count == 0 || physAddr.QuadPart < 0)
+        return 0;
+
+    ULONG64 startPa = (ULONG64)physAddr.QuadPart;
+    if (startPa > (~0ULL - count))
         return 0;
 
 #if ENABLE_VT_FRAMEWORK
     if (VtEngine::IsActive())
     {
-        const ULONG64 copied = (VT_PREFER_HYPERCALL_MEM_RW) ? VtEngine::ReadPhysicalMemory((ULONG64)physAddr.QuadPart, buf, count) : 0;
+        const ULONG64 copied = (VT_PREFER_HYPERCALL_MEM_RW) ? VtEngine::ReadPhysicalMemory(startPa, buf, count) : 0;
         if (copied == count)
         {
-#if LC_ENABLE_READ_STATS
-            LcPte_CheckAndReportStats(count);
-#endif
             return count;
         }
     }
 #endif
+    if (!LcPte_AcquireEngine())
+        return 0;
+
     ULONG uReadOffset = 0;
     while (uReadOffset < count)
     {
-        ULONG64 currentPa = (ULONG64)physAddr.QuadPart + uReadOffset;
-        ULONG pageOffset = (ULONG)(currentPa & 0xFFFULL);
-        ULONG toRead = min(PAGE_SIZE - pageOffset, count - uReadOffset);
-        if (!LcPte_CopyPhysical(currentPa, buf + uReadOffset, toRead, FALSE))
+        KIRQL oldIrql = LcPte_RaiseToDispatch();
+        ULONG batchPages = 0;
+        BOOLEAN batchOk = TRUE;
+
+        while (uReadOffset < count && batchPages < LC_PTE_IRQL_BATCH_PAGES)
+        {
+            ULONG64 currentPa = startPa + uReadOffset;
+            ULONG pageOffset = (ULONG)(currentPa & 0xFFFULL);
+            ULONG toRead = min(PAGE_SIZE - pageOffset, count - uReadOffset);
+
+            // 预取下一页对应槽位
+            if (uReadOffset + toRead < count)
+            {
+                ULONG cpu = LcPte_GetCurrentCpuIndex();
+                if (cpu < g_PteEngine.CpuCount)
+                {
+                    ULONG64 nextPfn = ((currentPa + toRead) & g_PteEngine.PhysPageMask) >> 12;
+                    ULONG nextIdx = (cpu * g_PteEngine.SlotsPerCpu) + LcPte_HashPfn(nextPfn);
+                    _mm_prefetch((const char *)&g_PteEngine.Slots[nextIdx], _MM_HINT_T0);
+                }
+            }
+
+            if (!LcPte_CopyPhysicalAtDispatch(currentPa, buf + uReadOffset, toRead, FALSE))
+            {
+                batchOk = FALSE;
+                break;
+            }
+            uReadOffset += toRead;
+            batchPages++;
+        }
+
+        LcPte_LowerIrql(oldIrql);
+
+        if (!batchOk)
         {
 #if ENABLE_VT_FRAMEWORK
+            ULONG64 currentPa = startPa + uReadOffset;
+            ULONG pageOffset = (ULONG)(currentPa & 0xFFFULL);
+            ULONG toRead = min(PAGE_SIZE - pageOffset, count - uReadOffset);
             if (VtEngine::IsActive() && VtEngine::ReadPhysicalMemory(currentPa, buf + uReadOffset, toRead) == toRead)
             {
                 uReadOffset += toRead;
@@ -744,57 +969,75 @@ ULONG LcPte_ReadPhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, ULONG cou
 #endif
             break;
         }
-
-        uReadOffset += toRead;
     }
 
-#if LC_ENABLE_READ_STATS
-    if (uReadOffset > 0)
-    {
-        LcPte_CheckAndReportStats(uReadOffset);
-    }
-#endif
-
+    LcPte_ReleaseEngine();
     return uReadOffset;
 }
 
 static ULONG LcPte_WritePhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, ULONG count)
 {
-    if (!buf || count == 0)
+    if (!buf || count == 0 || physAddr.QuadPart < 0)
+        return 0;
+
+    ULONG64 startPa = (ULONG64)physAddr.QuadPart;
+    if (startPa > (~0ULL - count))
         return 0;
 
 #if ENABLE_VT_FRAMEWORK
     if (VtEngine::IsActive())
     {
-        const ULONG64 copied = (VT_PREFER_HYPERCALL_MEM_RW) ? VtEngine::WritePhysicalMemory((ULONG64)physAddr.QuadPart, buf, count) : 0;
+        const ULONG64 copied = (VT_PREFER_HYPERCALL_MEM_RW) ? VtEngine::WritePhysicalMemory(startPa, buf, count) : 0;
         if (copied == count)
         {
             return count;
         }
     }
 #endif
+    if (!LcPte_AcquireEngine())
+        return 0;
+
     ULONG uWriteOffset = 0;
     while (uWriteOffset < count)
     {
-        ULONG64 currentPa = (ULONG64)physAddr.QuadPart + uWriteOffset;
-        ULONG pageOffset = (ULONG)(currentPa & 0xFFFULL);
-        ULONG toWrite = min(PAGE_SIZE - pageOffset, count - uWriteOffset);
-        if (!LcPte_CopyPhysical(currentPa, buf + uWriteOffset, toWrite, TRUE))
+        KIRQL oldIrql = LcPte_RaiseToDispatch();
+        ULONG batchPages = 0;
+        BOOLEAN batchOk = TRUE;
+
+        while (uWriteOffset < count && batchPages < LC_PTE_IRQL_BATCH_PAGES)
+        {
+            ULONG64 currentPa = startPa + uWriteOffset;
+            ULONG pageOffset = (ULONG)(currentPa & 0xFFFULL);
+            ULONG toWrite = min(PAGE_SIZE - pageOffset, count - uWriteOffset);
+            if (!LcPte_CopyPhysicalAtDispatch(currentPa, buf + uWriteOffset, toWrite, TRUE))
+            {
+                batchOk = FALSE;
+                break;
+            }
+            uWriteOffset += toWrite;
+            batchPages++;
+        }
+
+        LcPte_LowerIrql(oldIrql);
+
+        if (!batchOk)
         {
 #if ENABLE_VT_FRAMEWORK
+            ULONG64 currentPa = startPa + uWriteOffset;
+            ULONG pageOffset = (ULONG)(currentPa & 0xFFFULL);
+            ULONG toWrite = min(PAGE_SIZE - pageOffset, count - uWriteOffset);
             if (VtEngine::IsActive() && VtEngine::WritePhysicalMemory(currentPa, buf + uWriteOffset, toWrite) == toWrite)
             {
                 uWriteOffset += toWrite;
                 continue;
             }
 #endif
-            DBG("[-] LcPte_WritePhysical: Failed at PA=0x%016llX (offset=%lu/%lu)", currentPa, uWriteOffset, count);
+            DBG("[-] LcPte_WritePhysical: Failed at PA=0x%016llX (offset=%lu/%lu)", startPa + uWriteOffset, uWriteOffset, count);
             break;
         }
-
-        uWriteOffset += toWrite;
     }
 
+    LcPte_ReleaseEngine();
     if (uWriteOffset < count)
     {
         DBG("[-] LcPte_WritePhysical: Incomplete write PA=0x%016llX, Written=%lu/%lu", physAddr.QuadPart, uWriteOffset, count);
@@ -803,12 +1046,20 @@ static ULONG LcPte_WritePhysicalContiguous(LARGE_INTEGER physAddr, PUCHAR buf, U
     return uWriteOffset;
 }
 
+static __forceinline BOOLEAN LcIsCanonicalVa(_In_ ULONG64 Va)
+{
+    LONG64 s = (LONG64)Va >> 47;
+    return (s == 0 || s == -1) ? TRUE : FALSE;
+}
+
 static BOOLEAN LcVirtToPhysFullWalk(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pPhysAddr,
-                                    _Out_ PULONG64 pL2Val, _Out_ PULONG64 pL1PfnPa)
+                                    _Out_ PULONG64 pL2Val, _Out_ PULONG64 pL1PfnPa, _Out_opt_ PULONG64 pPageSpan)
 {
     *pPhysAddr = 0;
     *pL2Val = 0;
     *pL1PfnPa = 0;
+    if (pPageSpan)
+        *pPageSpan = PAGE_SIZE;
 
     ULONG64 pml4_idx = (Va >> 39) & 0x1FF;
     ULONG64 pdpt_idx = (Va >> 30) & 0x1FF;
@@ -819,37 +1070,41 @@ static BOOLEAN LcVirtToPhysFullWalk(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PUL
     // 级别 1: PML4
     ULONG64 pml4_pa = (Cr3 & 0x0000FFFFFFFFF000ULL) + pml4_idx * 8;
     ULONG64 pml4e = 0;
-    if (!LcPte_CopyPhysical(pml4_pa, &pml4e, sizeof(pml4e), FALSE) || !(pml4e & 1))
+    if (!LcPte_ReadQword(pml4_pa, &pml4e) || !(pml4e & 1))
         return FALSE;
 
     // 级别 2: PDPT
     ULONG64 pdpt_pa = (pml4e & 0x0000FFFFFFFFF000ULL) + pdpt_idx * 8;
     ULONG64 pdpte = 0;
-    if (!LcPte_CopyPhysical(pdpt_pa, &pdpte, sizeof(pdpte), FALSE) || !(pdpte & 1))
+    if (!LcPte_ReadQword(pdpt_pa, &pdpte) || !(pdpte & 1))
         return FALSE;
     if (pdpte & (1ULL << 7))
     { // 1GB 超大页 (按 2MB 粒度对齐存入 L2)
         ULONG64 phys = (pdpte & 0x0000FFFFC0000000ULL) + (Va & 0x3FFFFFFFULL);
-        if ((phys & 0x7FFF000000000000ULL) != 0 || phys == 0)
+        if ((phys & LC_PHYS_HIGH_MASK) != 0 || phys == 0)
             return FALSE;
         *pPhysAddr = phys;
         *pL2Val = ((pdpte & 0x0000FFFFC0000000ULL) + (Va & 0x3FE00000ULL)) | LC_L2_LARGE_PAGE_BIT;
+        if (pPageSpan)
+            *pPageSpan = 0x40000000ULL - (Va & 0x3FFFFFFFULL);
         return TRUE;
     }
 
     // 级别 3: PD
     ULONG64 pd_pa = (pdpte & 0x0000FFFFFFFFF000ULL) + pd_idx * 8;
     ULONG64 pde = 0;
-    if (!LcPte_CopyPhysical(pd_pa, &pde, sizeof(pde), FALSE) || !(pde & 1))
+    if (!LcPte_ReadQword(pd_pa, &pde) || !(pde & 1))
         return FALSE;
     if (pde & (1ULL << 7))
     { // 2MB 大页
         ULONG64 base2m = (pde & 0x0000FFFFFFE00000ULL);
         ULONG64 phys = base2m + (Va & 0x1FFFFFULL);
-        if ((phys & 0x7FFF000000000000ULL) != 0 || phys == 0)
+        if ((phys & LC_PHYS_HIGH_MASK) != 0 || phys == 0)
             return FALSE;
         *pPhysAddr = phys;
         *pL2Val = base2m | LC_L2_LARGE_PAGE_BIT;
+        if (pPageSpan)
+            *pPageSpan = 0x200000ULL - (Va & 0x1FFFFFULL);
         return TRUE;
     }
 
@@ -857,12 +1112,12 @@ static BOOLEAN LcVirtToPhysFullWalk(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PUL
     ULONG64 ptBasePa = (pde & 0x0000FFFFFFFFF000ULL);
     ULONG64 pt_pa = ptBasePa + pt_idx * 8;
     ULONG64 pte = 0;
-    if (!LcPte_CopyPhysical(pt_pa, &pte, sizeof(pte), FALSE) || !(pte & 1))
+    if (!LcPte_ReadQword(pt_pa, &pte) || !(pte & 1))
         return FALSE;
 
     ULONG64 pfnPa = (pte & 0x0000FFFFFFFFF000ULL);
     ULONG64 phys = pfnPa + page_off;
-    if ((phys & 0x7FFF000000000000ULL) != 0 || phys == 0)
+    if ((phys & LC_PHYS_HIGH_MASK) != 0 || phys == 0)
         return FALSE;
 
     *pPhysAddr = phys;
@@ -872,16 +1127,20 @@ static BOOLEAN LcVirtToPhysFullWalk(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PUL
 }
 
 static BOOLEAN LcVirtToPhysEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 pPhysAddr, _In_ BOOLEAN AllowL1,
-                              _In_ BOOLEAN BypassCache)
+                              _In_ BOOLEAN BypassCache, _Out_opt_ PULONG64 pPageSpan)
 {
-    if (!Cr3 || !pPhysAddr)
+    if (pPageSpan)
+        *pPageSpan = PAGE_SIZE;
+
+    Cr3 &= 0x0000FFFFFFFFF000ULL;
+    if (!Cr3 || !pPhysAddr || !LcIsCanonicalVa(Va))
         return FALSE;
 
     if (!g_VaCacheEnabled || BypassCache)
     {
         ULONG64 l2Val = 0, l1Pa = 0;
-        _InterlockedIncrement64(&g_VaStatWalks);
-        return LcVirtToPhysFullWalk(Cr3, Va, pPhysAddr, &l2Val, &l1Pa);
+        LcVaStatIncWalk();
+        return LcVirtToPhysFullWalk(Cr3, Va, pPhysAddr, &l2Val, &l1Pa, pPageSpan);
     }
 
     const ULONG64 nowTick = LcReadInterruptTime100ns();
@@ -898,9 +1157,9 @@ static BOOLEAN LcVirtToPhysEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 
         if (LcVaLookup(g_VaL1Cache, set1, Cr3, vpn1, nowTick, &cachedPfnPa))
         {
             ULONG64 phys = (cachedPfnPa & 0x0000FFFFFFFFF000ULL) + pageOff;
-            if ((phys & 0x7FFF000000000000ULL) == 0 && phys != 0)
+            if ((phys & LC_PHYS_HIGH_MASK) == 0 && phys != 0)
             {
-                _InterlockedIncrement64(&g_VaStatL1Hits);
+                LcVaStatIncL1();
                 *pPhysAddr = phys;
                 return TRUE;
             }
@@ -914,10 +1173,12 @@ static BOOLEAN LcVirtToPhysEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 
         if (cachedL2 & LC_L2_LARGE_PAGE_BIT)
         {
             ULONG64 phys = (cachedL2 & 0x0000FFFFFFE00000ULL) + (Va & 0x1FFFFFULL);
-            if ((phys & 0x7FFF000000000000ULL) == 0 && phys != 0)
+            if ((phys & LC_PHYS_HIGH_MASK) == 0 && phys != 0)
             {
-                _InterlockedIncrement64(&g_VaStatL2Hits);
+                LcVaStatIncL2();
                 *pPhysAddr = phys;
+                if (pPageSpan)
+                    *pPageSpan = 0x200000ULL - (Va & 0x1FFFFFULL);
                 return TRUE;
             }
         }
@@ -926,16 +1187,16 @@ static BOOLEAN LcVirtToPhysEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 
             ULONG64 ptBasePa = (cachedL2 & 0x0000FFFFFFFFF000ULL);
             ULONG64 ptIdx = (Va >> 12) & 0x1FFULL;
             ULONG64 pte = 0;
-            if (LcPte_CopyPhysical(ptBasePa + ptIdx * 8, &pte, sizeof(pte), FALSE) && (pte & 1))
+            if (LcPte_ReadQword(ptBasePa + ptIdx * 8, &pte) && (pte & 1))
             {
                 ULONG64 pfnPa = (pte & 0x0000FFFFFFFFF000ULL);
                 ULONG64 phys = pfnPa + pageOff;
-                if ((phys & 0x7FFF000000000000ULL) == 0 && phys != 0)
+                if ((phys & LC_PHYS_HIGH_MASK) == 0 && phys != 0)
                 {
-                    _InterlockedIncrement64(&g_VaStatL2Hits);
+                    LcVaStatIncL2();
                     if (AllowL1)
                     {
-                        LcVaInsert(g_VaL1Cache, &g_VaL1Rr, set1, Cr3, vpn1, pfnPa, nowTick + LC_L1_TTL_100NS);
+                        LcVaInsert(g_VaL1Cache, set1, Cr3, vpn1, pfnPa, nowTick + LC_L1_TTL_100NS);
                     }
                     *pPhysAddr = phys;
                     return TRUE;
@@ -949,21 +1210,22 @@ static BOOLEAN LcVirtToPhysEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PULONG64 
 
     // 3. L1/L2 均未命中: 执行完整 4 级 Walk 并双级回填
     ULONG64 l2Val = 0, l1Pa = 0;
-    _InterlockedIncrement64(&g_VaStatWalks);
-    if (!LcVirtToPhysFullWalk(Cr3, Va, pPhysAddr, &l2Val, &l1Pa))
+    LcVaStatIncWalk();
+    if (!LcVirtToPhysFullWalk(Cr3, Va, pPhysAddr, &l2Val, &l1Pa, pPageSpan))
         return FALSE;
 
     if (l2Val != 0)
-        LcVaInsert(g_VaL2Cache, &g_VaL2Rr, set2, Cr3, vpn2, l2Val, nowTick + LC_L2_TTL_100NS);
+        LcVaInsert(g_VaL2Cache, set2, Cr3, vpn2, l2Val, nowTick + LC_L2_TTL_100NS);
     if (AllowL1 && l1Pa != 0)
-        LcVaInsert(g_VaL1Cache, &g_VaL1Rr, set1, Cr3, vpn1, l1Pa, nowTick + LC_L1_TTL_100NS);
+        LcVaInsert(g_VaL1Cache, set1, Cr3, vpn1, l1Pa, nowTick + LC_L1_TTL_100NS);
     return TRUE;
 }
 
 BOOLEAN LcReadVirtualMemoryEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffer, _In_ ULONG Size,
                               _In_ BOOLEAN BypassCache)
 {
-    if (!Cr3 || !Va || !Buffer || Size == 0)
+    Cr3 &= 0x0000FFFFFFFFF000ULL;
+    if (!Cr3 || !Va || !Buffer || Size == 0 || !LcIsCanonicalVa(Va) || Va > (~0ULL - Size) || !LcIsCanonicalVa(Va + Size - 1))
         return FALSE;
 
 #if ENABLE_VT_FRAMEWORK
@@ -985,19 +1247,29 @@ BOOLEAN LcReadVirtualMemoryEx(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buf
 
     while (bytesRemaining > 0)
     {
-        ULONG pageOffset = (ULONG)(curVa & 0xFFFULL);
-        ULONG bytesInPage = PAGE_SIZE - pageOffset;
-        ULONG chunk = (bytesRemaining < bytesInPage) ? bytesRemaining : bytesInPage;
-
         ULONG64 pa = 0;
-        if (!LcVirtToPhysEx(Cr3, curVa, &pa, TRUE, BypassCache))
+        ULONG64 pageSpan = PAGE_SIZE;
+        if (!LcVirtToPhysEx(Cr3, curVa, &pa, TRUE, BypassCache, &pageSpan))
         {
             return FALSE;
         }
 
-        if (!LcPte_CopyPhysical(pa, pDst, chunk, FALSE))
+        ULONG chunk = (bytesRemaining < pageSpan) ? bytesRemaining : (ULONG)pageSpan;
+        if (chunk <= PAGE_SIZE - (ULONG)(pa & 0xFFFULL))
         {
-            return FALSE;
+            if (!LcPte_CopyPhysical(pa, pDst, chunk, FALSE))
+            {
+                return FALSE;
+            }
+        }
+        else
+        {
+            LARGE_INTEGER liPa;
+            liPa.QuadPart = (LONGLONG)pa;
+            if (LcPte_ReadPhysicalContiguous(liPa, pDst, chunk) != chunk)
+            {
+                return FALSE;
+            }
         }
 
         pDst += chunk;
@@ -1015,7 +1287,8 @@ BOOLEAN LcReadVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _Out_ PVOID Buffe
 
 BOOLEAN LcWriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID Buffer, _In_ ULONG Size)
 {
-    if (!Cr3 || !Va || !Buffer || Size == 0)
+    Cr3 &= 0x0000FFFFFFFFF000ULL;
+    if (!Cr3 || !Va || !Buffer || Size == 0 || !LcIsCanonicalVa(Va) || Va > (~0ULL - Size) || !LcIsCanonicalVa(Va + Size - 1))
         return FALSE;
 
 #if ENABLE_VT_FRAMEWORK
@@ -1042,8 +1315,8 @@ BOOLEAN LcWriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_ const PVOID
         ULONG chunk = (bytesRemaining < bytesInPage) ? bytesRemaining : bytesInPage;
 
         ULONG64 pa = 0;
-        // 写操作严格绕过 L1 软 TLB 缓存，强制实时读 PTE 校验最新物理映射 (防 COW 误写旧页)
-        if (!LcVirtToPhysEx(Cr3, curVa, &pa, FALSE, FALSE))
+        // 写操作严格绕过 L1/L2 软 TLB 缓存，强制实时 4 级页表遍历校验最新物理映射 (防大页拆分/COW/PT回收脏写)
+        if (!LcVirtToPhysEx(Cr3, curVa, &pa, FALSE, TRUE, NULL))
         {
             return FALSE;
         }
@@ -1304,6 +1577,8 @@ _IRQL_requires_max_(PASSIVE_LEVEL) ULONG
                                _In_ SIZE_T Length)
 {
     UNREFERENCED_PARAMETER(UserVar);
+    if (Length > MAXULONG)
+        return 0;
     return LcPte_WritePhysicalContiguous(PhysicalAddress, lpBuffer, (ULONG)Length);
 }
 
@@ -1314,31 +1589,6 @@ static ULONG DeviceKernel_ReadPhys(_In_ PLC_CONTEXT ctxLC, _In_ LARGE_INTEGER ph
     return LcPte_ReadPhysicalContiguous(physAddr, buf, count);
 }
 
-static __forceinline ULONG64 LcMemMap_TranslateAddress(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 pa, _In_ ULONG cb)
-{
-    if (!ctxLC || ctxLC->cMemMap == 0 || !ctxLC->pMemMap)
-    {
-        return pa;
-    }
-
-    PLC_MEMMAP_ENTRY peMap = ctxLC->pMemMap;
-    if ((pa >= peMap->pa) && (pa + cb <= peMap->pa + peMap->cb))
-    {
-        return pa + peMap->paRemap - peMap->pa;
-    }
-
-    for (ULONG i = 0; i < ctxLC->cMemMap; i++)
-    {
-        peMap = &ctxLC->pMemMap[i];
-        if ((pa >= peMap->pa) && (pa + cb <= peMap->pa + peMap->cb))
-        {
-            return pa + peMap->paRemap - peMap->pa;
-        }
-    }
-
-    return pa;
-}
-
 static VOID DeviceKernel_ReadScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs, _Inout_ PMEM_SCATTER *ppMEMs)
 {
     if (!ctxLC || !ppMEMs || cpMEMs == 0)
@@ -1346,8 +1596,6 @@ static VOID DeviceKernel_ReadScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs, 
         return;
     }
 
-    MACHENIKE_KERNEL_INTERFACE *UserVar = ctxLC->UserVar;
-    UNREFERENCED_PARAMETER(UserVar);
     ULONG i = 0;
     while (i < cpMEMs)
     {
@@ -1373,7 +1621,8 @@ static VOID DeviceKernel_ReadScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs, 
                 break;
             }
             PMEM_SCATTER pPrev = ppMEMs[j - 1];
-            if ((pNext->qwA == pPrev->qwA + pPrev->cb) && (pNext->pb == pPrev->pb + pPrev->cb))
+            if ((pNext->qwA == pPrev->qwA + pPrev->cb) && (pNext->pb == pPrev->pb + pPrev->cb) &&
+                (pNext->cb <= (MAXULONG - totalContigBytes)))
             {
                 totalContigBytes += pNext->cb;
                 j++;
@@ -1386,9 +1635,9 @@ static VOID DeviceKernel_ReadScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs, 
 
         if (j > i + 1)
         {
-            // ★★★ 命中物理连续跨页块！单次跨页突发直读 (例如连续 16KB~400KB) ★★★
+            // ★★★ 命中物理连续跨页块！单次跨页突发直读 ★★★
             LARGE_INTEGER paStart;
-            paStart.QuadPart = pMEM->qwA;
+            paStart.QuadPart = (LONGLONG)pMEM->qwA;
             ULONG nRead = DeviceKernel_ReadPhys(ctxLC, paStart, pMEM->pb, totalContigBytes);
             if (nRead == totalContigBytes)
             {
@@ -1399,35 +1648,43 @@ static VOID DeviceKernel_ReadScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs, 
                 i = j;
                 continue;
             }
-            // 若大块读取偶发未全量成功，安全回退至单项逐页处理
+
+            // 按实际读出字节数标记前缀完整页，失败页置 FALSE 并推进游标，根除 O(N^2) 重读雪崩
+            ULONG rem = nRead;
+            ULONG k = i;
+            while (k < j && rem >= ppMEMs[k]->cb)
+            {
+                ppMEMs[k]->f = TRUE;
+                rem -= ppMEMs[k]->cb;
+                k++;
+            }
+            if (k < j)
+            {
+                ppMEMs[k]->f = FALSE;
+                k++;
+            }
+            i = k;
+            continue;
         }
 
         // 单项物理读路径
         LARGE_INTEGER pa;
-        pa.QuadPart = pMEM->qwA;
+        pa.QuadPart = (LONGLONG)pMEM->qwA;
         ULONG nRead = DeviceKernel_ReadPhys(ctxLC, pa, pMEM->pb, pMEM->cb);
-        if (nRead == pMEM->cb)
-        {
-            pMEM->f = TRUE;
-        }
-        else
-        {
-            pMEM->f = FALSE;
-        }
+        pMEM->f = (nRead == pMEM->cb) ? TRUE : FALSE;
         i++;
     }
 }
 
 static VOID DeviceKernel_WriteScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs, _Inout_ PMEM_SCATTER *ppMEMs)
 {
-    if (!ctxLC)
+    if (!ctxLC || !ppMEMs || cpMEMs == 0)
     {
         return;
     }
 
-    MACHENIKE_KERNEL_INTERFACE *UserVar = ctxLC->UserVar;
-    UNREFERENCED_PARAMETER(UserVar);
-    for (ULONG i = 0; i < cpMEMs; i++)
+    ULONG i = 0;
+    while (i < cpMEMs)
     {
         PMEM_SCATTER pMEM = ppMEMs[i];
         if (!pMEM || !pMEM->pb || pMEM->cb == 0 || pMEM->f || MEM_SCATTER_ADDR_ISINVALID(pMEM))
@@ -1436,17 +1693,73 @@ static VOID DeviceKernel_WriteScatter(_In_ PLC_CONTEXT ctxLC, _In_ ULONG cpMEMs,
             {
                 pMEM->f = FALSE;
             }
+            i++;
+            continue;
+        }
+
+        ULONG j = i + 1;
+        ULONG totalContigBytes = pMEM->cb;
+        while (j < cpMEMs)
+        {
+            PMEM_SCATTER pNext = ppMEMs[j];
+            if (!pNext || !pNext->pb || pNext->cb == 0 || pNext->f || MEM_SCATTER_ADDR_ISINVALID(pNext))
+            {
+                break;
+            }
+            PMEM_SCATTER pPrev = ppMEMs[j - 1];
+            if ((pNext->qwA == pPrev->qwA + pPrev->cb) && (pNext->pb == pPrev->pb + pPrev->cb) &&
+                (pNext->cb <= (MAXULONG - totalContigBytes)))
+            {
+                totalContigBytes += pNext->cb;
+                j++;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (j > i + 1)
+        {
+            LARGE_INTEGER paStart;
+            paStart.QuadPart = (LONGLONG)pMEM->qwA;
+            ULONG nWritten = LcPte_WritePhysicalContiguous(paStart, pMEM->pb, totalContigBytes);
+            if (nWritten == totalContigBytes)
+            {
+                for (ULONG k = i; k < j; k++)
+                {
+                    ppMEMs[k]->f = TRUE;
+                }
+                i = j;
+                continue;
+            }
+
+            ULONG rem = nWritten;
+            ULONG k = i;
+            while (k < j && rem >= ppMEMs[k]->cb)
+            {
+                ppMEMs[k]->f = TRUE;
+                rem -= ppMEMs[k]->cb;
+                k++;
+            }
+            if (k < j)
+            {
+                ppMEMs[k]->f = FALSE;
+                k++;
+            }
+            i = k;
             continue;
         }
 
         LARGE_INTEGER pa;
-        pa.QuadPart = pMEM->qwA;
+        pa.QuadPart = (LONGLONG)pMEM->qwA;
         ULONG nWritten = LcPte_WritePhysicalContiguous(pa, pMEM->pb, (ULONG)pMEM->cb);
         pMEM->f = (nWritten == pMEM->cb);
         if (!pMEM->f)
         {
             DBG("[-] DeviceKernel_WriteScatter: Write failed at PA=0x%016llX, Size=%lu", pMEM->qwA, pMEM->cb);
         }
+        i++;
     }
 }
 
@@ -1649,7 +1962,7 @@ BOOLEAN LcMemMap_GetRangesAsText(_In_ PLC_CONTEXT ctxLC, _Out_ PUCHAR *ppbDataOu
     }
 
     ULONG cb = ctxLC->cMemMap * 64 + 1;
-    PCHAR pb = (PCHAR)UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, cb, LC_POOL_TAG);
+    PCHAR pb = (PCHAR)UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, cb, LC_POOL_TAG);
     if (!pb)
     {
         return FALSE;
@@ -1728,7 +2041,7 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         if (ppbDataOut && pcbDataOut && ctxLC->UserVar)
         {
             PLC_STATISTICS pStat =
-                (PLC_STATISTICS)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, sizeof(LC_STATISTICS), LC_POOL_TAG);
+                (PLC_STATISTICS)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(LC_STATISTICS), LC_POOL_TAG);
             if (pStat)
             {
                 ctxLC->UserVar->Func.RtlZeroMemory(pStat, sizeof(LC_STATISTICS));
@@ -1759,7 +2072,8 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         }
         PLC_CMD_AGENT_MSR_REQ pReq = (PLC_CMD_AGENT_MSR_REQ)pbDataIn;
         ULONG cbRsp = sizeof(LC_CMD_AGENT_MSR_RSP);
-        PLC_CMD_AGENT_MSR_RSP pRsp = (PLC_CMD_AGENT_MSR_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, cbRsp, LC_POOL_TAG);
+        PLC_CMD_AGENT_MSR_RSP pRsp =
+            (PLC_CMD_AGENT_MSR_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, cbRsp, LC_POOL_TAG);
         if (!pRsp)
             return FALSE;
         ctxLC->UserVar->Func.RtlZeroMemory(pRsp, cbRsp);
@@ -1780,9 +2094,15 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         }
 
         if (ppbDataOut)
+        {
             *ppbDataOut = (PUCHAR)pRsp;
-        if (pcbDataOut)
-            *pcbDataOut = cbRsp;
+            if (pcbDataOut)
+                *pcbDataOut = cbRsp;
+        }
+        else
+        {
+            ctxLC->UserVar->Func.ExFreePoolWithTag(pRsp, LC_POOL_TAG);
+        }
         return TRUE;
     }
 
@@ -1794,7 +2114,8 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         }
         PLC_CMD_AGENT_CPUID_REQ pReq = (PLC_CMD_AGENT_CPUID_REQ)pbDataIn;
         ULONG cbRsp = sizeof(LC_CMD_AGENT_CPUID_RSP);
-        PLC_CMD_AGENT_CPUID_RSP pRsp = (PLC_CMD_AGENT_CPUID_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, cbRsp, LC_POOL_TAG);
+        PLC_CMD_AGENT_CPUID_RSP pRsp =
+            (PLC_CMD_AGENT_CPUID_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, cbRsp, LC_POOL_TAG);
         if (!pRsp)
             return FALSE;
         ctxLC->UserVar->Func.RtlZeroMemory(pRsp, cbRsp);
@@ -1817,9 +2138,15 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         }
 
         if (ppbDataOut)
+        {
             *ppbDataOut = (PUCHAR)pRsp;
-        if (pcbDataOut)
-            *pcbDataOut = cbRsp;
+            if (pcbDataOut)
+                *pcbDataOut = cbRsp;
+        }
+        else
+        {
+            ctxLC->UserVar->Func.ExFreePoolWithTag(pRsp, LC_POOL_TAG);
+        }
         return TRUE;
     }
 
@@ -1830,15 +2157,14 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
             return FALSE;
         }
         PLC_CMD_AGENT_BYTECODE_REQ pReq = (PLC_CMD_AGENT_BYTECODE_REQ)pbDataIn;
-        ULONG expectedMin = sizeof(LC_CMD_AGENT_BYTECODE_REQ) + pReq->cInstructions * sizeof(VM_INSTRUCTION);
-        if (cbDataIn < expectedMin)
+        if (pReq->cInstructions > (cbDataIn - sizeof(LC_CMD_AGENT_BYTECODE_REQ)) / sizeof(VM_INSTRUCTION))
         {
             return FALSE;
         }
 
         ULONG cbRsp = sizeof(LC_CMD_AGENT_BYTECODE_RSP);
         PLC_CMD_AGENT_BYTECODE_RSP pRsp =
-            (PLC_CMD_AGENT_BYTECODE_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, cbRsp, LC_POOL_TAG);
+            (PLC_CMD_AGENT_BYTECODE_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, cbRsp, LC_POOL_TAG);
         if (!pRsp)
             return FALSE;
         ctxLC->UserVar->Func.RtlZeroMemory(pRsp, cbRsp);
@@ -1852,24 +2178,32 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         pRsp->qwResult = result;
 
         if (ppbDataOut)
+        {
             *ppbDataOut = (PUCHAR)pRsp;
-        if (pcbDataOut)
-            *pcbDataOut = cbRsp;
+            if (pcbDataOut)
+                *pcbDataOut = cbRsp;
+        }
+        else
+        {
+            ctxLC->UserVar->Func.ExFreePoolWithTag(pRsp, LC_POOL_TAG);
+        }
         return TRUE;
     }
 
     case LC_CMD_BENCHMARK_READ_1S:
     {
-        ULONG64 targetPa = 0x1000;
+        if ((KIRQL)__readcr8() != PASSIVE_LEVEL)
+        {
+            return FALSE;
+        }
+
+        ULONG64 reqPa = 0;
         ULONG testReadSize = PAGE_SIZE;
 
         if (pbDataIn && cbDataIn >= sizeof(LC_CMD_BENCHMARK_REQ))
         {
             PLC_CMD_BENCHMARK_REQ pReq = (PLC_CMD_BENCHMARK_REQ)pbDataIn;
-            if (pReq->qwPhysicalAddress != 0)
-            {
-                targetPa = pReq->qwPhysicalAddress;
-            }
+            reqPa = pReq->qwPhysicalAddress;
             if (pReq->cbRead > 0 && pReq->cbRead <= PAGE_SIZE)
             {
                 testReadSize = pReq->cbRead;
@@ -1880,100 +2214,123 @@ static BOOLEAN DeviceKernel_Command(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 fOption
         PUCHAR pTestBuf = NULL;
         if (ctxLC->UserVar)
         {
-            pTestBuf = (PUCHAR)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, PAGE_SIZE, LC_POOL_TAG);
+            pTestBuf = (PUCHAR)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, PAGE_SIZE, LC_POOL_TAG);
         }
         if (!pTestBuf)
         {
             return FALSE;
         }
 
+        // 选择合法连续 RAM 区间并跨最多 16384 页 (64MB) 步进，避免单页 0x1000 不可读或纯 L1/TLB 热读失真
+        ULONG64 targetPa = (reqPa != 0) ? (reqPa & ~0xFFFULL) : 0x1000ULL;
+        ULONG64 spanPages = 1;
+        ULONG rangeCount = g_PteEngine.RamRangeCount;
+        if (rangeCount > LC_MAX_RAM_RANGES)
+        {
+            rangeCount = LC_MAX_RAM_RANGES;
+        }
+        if (reqPa != 0)
+        {
+            for (ULONG i = 0; i < rangeCount; ++i)
+            {
+                const LC_RAM_RANGE *r = &g_PteEngine.RamRanges[i];
+                if (targetPa >= r->Start && targetPa + PAGE_SIZE <= r->End)
+                {
+                    ULONG64 avail = (r->End - targetPa) / PAGE_SIZE;
+                    spanPages = (avail > 16384ULL) ? 16384ULL : ((avail > 0) ? avail : 1ULL);
+                    break;
+                }
+            }
+        }
+        if (reqPa == 0 || (rangeCount > 0 && !LcPte_IsValidRamRange(targetPa, testReadSize)))
+        {
+            ULONG64 bestLen = 0;
+            for (ULONG i = 0; i < rangeCount; ++i)
+            {
+                const LC_RAM_RANGE *r = &g_PteEngine.RamRanges[i];
+                ULONG64 alignedStart = (r->Start + 0xFFFULL) & ~0xFFFULL;
+                if (r->End > alignedStart && (r->End - alignedStart) > bestLen)
+                {
+                    bestLen = r->End - alignedStart;
+                    targetPa = alignedStart;
+                }
+            }
+            if (bestLen >= PAGE_SIZE)
+            {
+                ULONG64 avail = bestLen / PAGE_SIZE;
+                spanPages = (avail > 16384ULL) ? 16384ULL : avail;
+            }
+        }
+
         ULONG64 opCount = 0;
+        ULONG64 iterCount = 0;
         ULONG64 byteCount = 0;
-        ULONG64 fastHitCount = 0;
 
-        LARGE_INTEGER startTime, curTime;
-        KeQuerySystemTime(&startTime);
-        ULONG64 targetTime = startTime.QuadPart + 10000000ULL; // 1秒 = 10,000,000 个 100ns
+        ULONG64 start100ns = LcReadInterruptTime100ns();
+        ULONG64 targetTime = start100ns + 10000000ULL; // 1秒 = 10,000,000 个 100ns
 
-#if LC_ENABLE_READ_STATS
-        LONG64 hitsBefore = g_LcPteStats.PeriodFastHits;
-#endif
-
-        // 执行 1 秒无限制高速物理内存直读压测
+        // 执行 1 秒跨页物理内存读压测（复用统一读取入口，覆盖 VT/PTE 实际路径）
         while (TRUE)
         {
-            if (LcPte_CopyPhysical(targetPa, pTestBuf, testReadSize, FALSE))
+            ULONG64 pageIdx = (spanPages > 1) ? ((iterCount * 17ULL) % spanPages) : 0ULL;
+            LARGE_INTEGER liPa;
+            liPa.QuadPart = (LONGLONG)(targetPa + pageIdx * PAGE_SIZE);
+            if (LcPte_ReadPhysicalContiguous(liPa, pTestBuf, testReadSize) == testReadSize)
             {
                 opCount++;
                 byteCount += testReadSize;
             }
+            iterCount++;
 
-            // 每 256 次采样一次时间，将计时开销降到千分之一以下，真实榨干物理读取极限性能
-            if ((opCount & 0xFF) == 0)
+            // 每 256 次迭代采样一次单调时钟，防失败路径死循环
+            if ((iterCount & 0xFF) == 0)
             {
-                KeQuerySystemTime(&curTime);
-                if ((ULONG64)curTime.QuadPart >= targetTime)
+                if (LcReadInterruptTime100ns() >= targetTime)
                 {
                     break;
                 }
             }
         }
 
-        KeQuerySystemTime(&curTime);
-        ULONG64 elapsed100ns = curTime.QuadPart - startTime.QuadPart;
-        if (elapsed100ns == 0)
-        {
-            elapsed100ns = 1;
-        }
-
-#if LC_ENABLE_READ_STATS
-        LONG64 hitsAfter = g_LcPteStats.PeriodFastHits;
-        fastHitCount = (hitsAfter >= hitsBefore) ? (ULONG64)(hitsAfter - hitsBefore) : opCount;
-        if (fastHitCount > opCount)
-            fastHitCount = opCount;
-#else
-        fastHitCount = opCount;
-#endif
+        ULONG64 end100ns = LcReadInterruptTime100ns();
+        ULONG64 elapsed100ns = (end100ns > start100ns) ? (end100ns - start100ns) : 1;
 
         ULONG64 qps = (opCount * 10000000ULL) / elapsed100ns;
-        ULONG64 kbps = (byteCount * 10000000ULL) / (elapsed100ns * 1024ULL);
+        ULONG64 kbps = ((byteCount / 1024ULL) * 10000000ULL) / elapsed100ns;
         ULONG64 mbInt = kbps / 1024ULL;
         ULONG64 mbDec = ((kbps % 1024ULL) * 100ULL) / 1024ULL;
-        ULONG64 hitRate = (opCount > 0) ? ((fastHitCount * 100ULL) / opCount) : 100;
+        ULONG64 successRate = (iterCount > 0) ? ((opCount * 100ULL) / iterCount) : 0;
 
-        // 调试器控制台输出格式化压测报告
         DBG("\n"
             "====================================================================\n"
-            "[BENCHMARK] 1-Second Continuous Memory Read Benchmark Finished!\n"
-            "[BENCHMARK] Target PA     : 0x%016I64X (Read Size: %u bytes)\n"
-            "[BENCHMARK] Total Reads   : %I64u ops (in %I64u.%04I64u sec)\n"
+            "[BENCHMARK] 1-Second Cross-Page Physical Read Benchmark Finished!\n"
+            "[BENCHMARK] Target PA     : 0x%016I64X (Span: %I64u pages, Read: %u bytes)\n"
+            "[BENCHMARK] Total Reads   : %I64u / %I64u ops (in %I64u.%04I64u sec)\n"
             "[BENCHMARK] QPS / Speed   : %I64u reads/sec\n"
             "[BENCHMARK] Bandwidth     : %I64u.%02I64u MB/s\n"
-            "[BENCHMARK] Fast-Path Hit : %I64u%% (%I64u / %I64u)\n"
+            "[BENCHMARK] Success Rate  : %I64u%%\n"
             "====================================================================\n\n",
-            targetPa, testReadSize, opCount, elapsed100ns / 10000000ULL, (elapsed100ns % 10000000ULL) / 1000ULL, qps, mbInt, mbDec, hitRate,
-            fastHitCount, opCount);
+            targetPa, spanPages, testReadSize, opCount, iterCount, elapsed100ns / 10000000ULL,
+            (elapsed100ns % 10000000ULL) / 1000ULL, qps, mbInt, mbDec, successRate);
 
-        // 释放临时读取缓冲
         ctxLC->UserVar->Func.ExFreePoolWithTag(pTestBuf, LC_POOL_TAG);
 
-        // 如果调用者要求返回数据，组装并返回 LC_CMD_BENCHMARK_RSP
         if (ppbDataOut && pcbDataOut && ctxLC->UserVar)
         {
             ULONG cbRsp = sizeof(LC_CMD_BENCHMARK_RSP);
             PLC_CMD_BENCHMARK_RSP pRsp =
-                (PLC_CMD_BENCHMARK_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, cbRsp, LC_POOL_TAG);
+                (PLC_CMD_BENCHMARK_RSP)ctxLC->UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, cbRsp, LC_POOL_TAG);
             if (pRsp)
             {
                 ctxLC->UserVar->Func.RtlZeroMemory(pRsp, cbRsp);
                 pRsp->TotalOperations = opCount;
                 pRsp->TotalBytes = byteCount;
-                pRsp->FastPathHits = fastHitCount;
+                pRsp->FastPathHits = iterCount;
                 pRsp->Elapsed100ns = elapsed100ns;
                 pRsp->Qps = qps;
                 pRsp->BandwidthMBs = mbInt;
                 pRsp->BandwidthDecMBs = mbDec;
-                pRsp->HitRatePercent = hitRate;
+                pRsp->HitRatePercent = successRate;
 
                 *ppbDataOut = (PUCHAR)pRsp;
                 *pcbDataOut = cbRsp;
@@ -2018,7 +2375,7 @@ BOOLEAN LcMemMap_AddRange(_In_ PLC_CONTEXT ctxLC, _In_ ULONG64 pa, _In_ ULONG64 
     {
         ULONG newMax = ctxLC->cMemMapMax * 2;
         PLC_MEMMAP_ENTRY pNew =
-            (PLC_MEMMAP_ENTRY)UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, newMax * sizeof(LC_MEMMAP_ENTRY), LC_POOL_TAG);
+            (PLC_MEMMAP_ENTRY)UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, newMax * sizeof(LC_MEMMAP_ENTRY), LC_POOL_TAG);
         if (!pNew)
         {
             return FALSE;
@@ -2056,7 +2413,7 @@ BOOLEAN LcMemMap_GetRangesAsStruct(_In_ PLC_CONTEXT ctxLC, _Out_ PUCHAR *ppbData
 
     MACHENIKE_KERNEL_INTERFACE *UserVar = ctxLC->UserVar;
     ULONG cb = ctxLC->cMemMap * sizeof(LC_MEMMAP_ENTRY);
-    PUCHAR pb = (PUCHAR)UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, cb ? cb : sizeof(LC_MEMMAP_ENTRY), LC_POOL_TAG);
+    PUCHAR pb = (PUCHAR)UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, cb ? cb : sizeof(LC_MEMMAP_ENTRY), LC_POOL_TAG);
     if (!pb)
     {
         return FALSE;
@@ -2166,7 +2523,7 @@ HANDLE LcCreateEx(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Inout_ PLC_CONFIG p
         return NULL;
     }
 
-    PLC_CONTEXT ctxLC = (PLC_CONTEXT)UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, sizeof(LC_CONTEXT), LC_POOL_TAG);
+    PLC_CONTEXT ctxLC = (PLC_CONTEXT)UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, sizeof(LC_CONTEXT), LC_POOL_TAG);
     if (!ctxLC)
     {
         return NULL;
@@ -2197,13 +2554,19 @@ HANDLE LcCreateEx(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Inout_ PLC_CONFIG p
     ctxLC->pfnClose = DeviceKernel_Close;
     ctxLC->cMemMapMax = 64;
     ctxLC->pMemMap =
-        (PLC_MEMMAP_ENTRY)UserVar->Func.ExAllocatePoolWithTag(NonPagedPool, ctxLC->cMemMapMax * sizeof(LC_MEMMAP_ENTRY), LC_POOL_TAG);
+        (PLC_MEMMAP_ENTRY)UserVar->Func.ExAllocatePoolWithTag(NonPagedPoolNx, ctxLC->cMemMapMax * sizeof(LC_MEMMAP_ENTRY), LC_POOL_TAG);
     if (ctxLC->pMemMap)
     {
         UserVar->Func.RtlZeroMemory(ctxLC->pMemMap, ctxLC->cMemMapMax * sizeof(LC_MEMMAP_ENTRY));
     }
 
-    PPHYSICAL_MEMORY_RANGE MmPhysicalMemoryRange = UserVar->Func.MmGetPhysicalMemoryRanges();
+    PPHYSICAL_MEMORY_RANGE MmPhysicalMemoryRange = UserVar->MmPhysicalMemoryRange;
+    BOOLEAN fFreePhysRange = FALSE;
+    if (!MmPhysicalMemoryRange && UserVar->Func.MmGetPhysicalMemoryRanges)
+    {
+        MmPhysicalMemoryRange = UserVar->Func.MmGetPhysicalMemoryRanges();
+        fFreePhysRange = (MmPhysicalMemoryRange != NULL);
+    }
     if (MmPhysicalMemoryRange)
     {
         int number_of_runs = 0;
@@ -2211,25 +2574,32 @@ HANDLE LcCreateEx(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Inout_ PLC_CONFIG p
              (MmPhysicalMemoryRange[number_of_runs].BaseAddress.QuadPart) || (MmPhysicalMemoryRange[number_of_runs].NumberOfBytes.QuadPart);
              number_of_runs++)
             ;
-        if (number_of_runs <= 100)
+        int copyRuns = (number_of_runs <= 100) ? number_of_runs : 100;
+        ctxLC->MemInfo.NumberOfRuns.QuadPart = copyRuns;
+        if (copyRuns > 0)
         {
-            ctxLC->MemInfo.NumberOfRuns.QuadPart = number_of_runs;
-            UserVar->Func.memmove(&ctxLC->MemInfo.Run[0], MmPhysicalMemoryRange, number_of_runs * sizeof(PHYSICAL_MEMORY_RANGE));
+            UserVar->Func.memmove(&ctxLC->MemInfo.Run[0], MmPhysicalMemoryRange, copyRuns * sizeof(PHYSICAL_MEMORY_RANGE));
+        }
+        for (int r = 0; r < number_of_runs; r++)
+        {
+            ULONG64 base = (ULONG64)MmPhysicalMemoryRange[r].BaseAddress.QuadPart;
+            ULONG64 len = (ULONG64)MmPhysicalMemoryRange[r].NumberOfBytes.QuadPart;
             if (ctxLC->pMemMap)
             {
-                for (int r = 0; r < number_of_runs; r++)
+                LcMemMap_AddRange(ctxLC, base, len, base);
+            }
+            if (len > 0 && base <= (~0ULL - len))
+            {
+                ULONG64 runMax = base + len;
+                if (runMax > ctxLC->Config.paMax)
                 {
-                    LcMemMap_AddRange(ctxLC, (ULONG64)MmPhysicalMemoryRange[r].BaseAddress.QuadPart,
-                                      (ULONG64)MmPhysicalMemoryRange[r].NumberOfBytes.QuadPart,
-                                      (ULONG64)MmPhysicalMemoryRange[r].BaseAddress.QuadPart);
-                    ULONG64 runMax =
-                        (ULONG64)MmPhysicalMemoryRange[r].BaseAddress.QuadPart + (ULONG64)MmPhysicalMemoryRange[r].NumberOfBytes.QuadPart;
-                    if (runMax > ctxLC->Config.paMax)
-                    {
-                        ctxLC->Config.paMax = runMax;
-                    }
+                    ctxLC->Config.paMax = runMax;
                 }
             }
+        }
+        if (fFreePhysRange && UserVar->Func.ExFreePoolWithTag)
+        {
+            UserVar->Func.ExFreePoolWithTag(MmPhysicalMemoryRange, 0);
         }
     }
 
@@ -2257,13 +2627,12 @@ VOID LcClose(_In_opt_ HANDLE hLC)
     }
 
     PLC_CONTEXT ctxLC = (PLC_CONTEXT)hLC;
-    if (ctxLC->version != LC_CONTEXT_VERSION)
+    if (_InterlockedCompareExchange((volatile LONG *)&ctxLC->version, 0, LC_CONTEXT_VERSION) != LC_CONTEXT_VERSION)
     {
         return;
     }
 
-    // 先原子抹除 version 签名与函数指针，阻断任何并发悬垂访问
-    ctxLC->version = 0;
+    // 原子抹除函数指针，阻断任何并发悬垂访问
     ctxLC->pfnReadScatter = NULL;
     ctxLC->pfnWriteScatter = NULL;
     ctxLC->pfnGetOption = NULL;

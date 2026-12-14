@@ -63,9 +63,15 @@ void read_phys_mem(vcpu* const cpu) {
   auto const ctx = cpu->ctx;
 
   // arguments
-  auto const dst  = reinterpret_cast<uint8_t*>(ctx->rcx);
-  auto const src  = host_physical_memory_base + ctx->rdx;
-  auto const size = ctx->r8;
+  auto const dst    = reinterpret_cast<uint8_t*>(ctx->rcx);
+  auto const src_pa = ctx->rdx;
+  auto const size   = ctx->r8;
+
+  if (!size || !host_physical_range_mapped(src_pa, size)) {
+    ctx->rax = 0;
+    skip_instruction();
+    return;
+  }
 
   size_t bytes_read = 0;
 
@@ -90,9 +96,15 @@ void read_phys_mem(vcpu* const cpu) {
     }
 
     auto const curr_size = min(dst_remaining, size - bytes_read);
+    auto const curr_src  = host_physical_to_virtual(src_pa + bytes_read, curr_size);
+    if (!curr_src) {
+      ctx->rax = bytes_read;
+      skip_instruction();
+      return;
+    }
 
     host_exception_info e;
-    memcpy_safe(e, curr_dst, src + bytes_read, curr_size);
+    memcpy_safe(e, curr_dst, curr_src, curr_size);
 
     if (e.exception_occurred) {
       inject_hw_exception(general_protection, 0);
@@ -111,9 +123,15 @@ void write_phys_mem(vcpu* const cpu) {
   auto const ctx = cpu->ctx;
 
   // arguments
-  auto const dst  = host_physical_memory_base + ctx->rcx;
-  auto const src  = reinterpret_cast<uint8_t*>(ctx->rdx);
-  auto const size = ctx->r8;
+  auto const dst_pa = ctx->rcx;
+  auto const src    = reinterpret_cast<uint8_t*>(ctx->rdx);
+  auto const size   = ctx->r8;
+
+  if (!size || !host_physical_range_mapped(dst_pa, size)) {
+    ctx->rax = 0;
+    skip_instruction();
+    return;
+  }
 
   size_t bytes_read = 0;
 
@@ -134,13 +152,21 @@ void write_phys_mem(vcpu* const cpu) {
       error.user_mode_access = (current_guest_cpl() == 3);
 
       //inject_hw_exception(page_fault, error.flags);
+      ctx->rax = bytes_read;
+      skip_instruction();
       return;
     }
 
     auto const curr_size = min(size - bytes_read, src_remaining);
+    auto const curr_dst  = host_physical_to_virtual(dst_pa + bytes_read, curr_size);
+    if (!curr_dst) {
+      ctx->rax = bytes_read;
+      skip_instruction();
+      return;
+    }
 
     host_exception_info e;
-    memcpy_safe(e, dst + bytes_read, curr_src, curr_size);
+    memcpy_safe(e, curr_dst, curr_src, curr_size);
 
     if (e.exception_occurred) {
       inject_hw_exception(general_protection, 0);
@@ -188,6 +214,8 @@ void read_virt_mem(vcpu* const cpu) {
       error.user_mode_access = (current_guest_cpl() == 3);
 
       //inject_hw_exception(page_fault, error.flags);
+      ctx->rax = bytes_read;
+      skip_instruction();
       return;
     }
 
@@ -249,7 +277,8 @@ void write_virt_mem(vcpu* const cpu) {
       error.user_mode_access = (current_guest_cpl() == 3);
 
       //inject_hw_exception(page_fault, error.flags);
-      ctx->rax = 0;
+      ctx->rax = bytes_read;
+      skip_instruction();
       return;
     }
 

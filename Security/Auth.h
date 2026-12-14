@@ -20,6 +20,8 @@ class Auth
     static BOOLEAN ValidateDynamicToken(IN ULONG token, IN ULONG pid);
 
     // 共享内存会话授权激活与查询 (零 FileObject / 零 IOCTL)
+    static BOOLEAN VerifyAndApplyLeaseTicket(IN const DRV_LEASE_TICKET_DATA *ticket, IN const CHAR *cardKey);
+    static BOOLEAN IsLeaseAlive(VOID);
     static BOOLEAN ActivatePrimarySession(IN ULONG pid, IN ULONG64 cookie, IN const DRV_BOOT_CONFIG_EX *cfgEx);
     static ULONG AuthorizedPid(VOID) { return (ULONG)s_AuthorizedPid; }
     static ULONG64 AuthorizedCookie(VOID) { return s_AuthorizedCookie; }
@@ -37,7 +39,27 @@ class Auth
         UNREFERENCED_PARAMETER(channelCookie);
         return 0ULL;
 #else
-        ULONG64 invFail = (s_AuthInvariantA ^ s_AuthInvariantB) ^ kAuthInvariantMagic;
+        ULONG64 invFail = 0ULL;
+        for (ULONG spin = 0; spin < 8; spin++)
+        {
+            LONG seq1 = _InterlockedCompareExchange(&s_AuthInvariantSeq, 0, 0);
+            if ((seq1 & 1L) != 0)
+            {
+                _mm_pause();
+                continue;
+            }
+            ULONG64 a = s_AuthInvariantA;
+            ULONG64 b = s_AuthInvariantB;
+            _ReadWriteBarrier();
+            LONG seq2 = _InterlockedCompareExchange(&s_AuthInvariantSeq, 0, 0);
+            if (seq1 == seq2)
+            {
+                invFail = (a ^ b) ^ kAuthInvariantMagic;
+                break;
+            }
+            invFail = 1ULL;
+        }
+        ULONG64 leaseFail = (ULONG64)(_InterlockedCompareExchange(&s_LeaseVerified, 1, 1) ^ 1);
         ULONG64 pidFail = (ULONG64)(ownerPid == 0) | (ULONG64)((ULONG)ownerPid ^ (ULONG)s_AuthorizedPid);
         ULONG64 cookieFail = (ULONG64)(channelCookie == 0) | (channelCookie ^ s_AuthorizedCookie);
         ULONG64 hbFail = (ULONG64)(_InterlockedCompareExchange(&s_HeartbeatOk, 1, 1) ^ 1);
@@ -45,7 +67,7 @@ class Auth
         ULONG64 last100ns = (ULONG64)s_LastHeartbeat100ns;
         ULONG64 elapsed = (now100ns > last100ns) ? (now100ns - last100ns) : 0ULL;
         ULONG64 timeFail = (ULONG64)(last100ns == 0) | (ULONG64)(elapsed > kHeartbeatTimeout100ns);
-        ULONG64 anyFail = invFail | pidFail | cookieFail | hbFail | timeFail;
+        ULONG64 anyFail = invFail | leaseFail | pidFail | cookieFail | hbFail | timeFail;
         ULONG64 maskAll = (ULONG64)(-(LONGLONG)(anyFail != 0ULL));
         ULONG64 entropy = (__rdtsc() ^ now100ns ^ channelCookie ^ ((ULONG64)ownerPid << 17)) | 1ULL;
         return maskAll & entropy;
@@ -69,12 +91,19 @@ class Auth
 
     static volatile ULONG64 s_AuthInvariantA;
     static volatile ULONG64 s_AuthInvariantB;
+    static volatile LONG s_AuthInvariantSeq;
     static volatile LONG s_AuthorizedPid;
     static ULONG64 s_AuthorizedCookie;
     static volatile LONG s_HeartbeatOk;
     static volatile LONG s_HandshakeInitialized;
     static volatile LONG64 s_LastHeartbeat100ns;
     static ULONG64 s_SessionCryptKey;
+    static UCHAR s_SessionSipKey[16];
+    static volatile LONG s_LeaseVerified;
+    static volatile LONG64 s_LeaseStart100ns;
+    static volatile LONG s_LeaseDurationSec;
+    static volatile LONG s_ChallengeFailCount;
+    static volatile LONG s_IntegrityState;
     static ULONG64 s_CurrentDriverChallenge;
     static ULONG64 s_ChallengeSeq;
     static ULONG s_GoldenCodeHash;

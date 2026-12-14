@@ -2099,7 +2099,7 @@ ULONG64 VtEngine::ReadPhysicalMemory(_In_ ULONG64 PhysAddr, _Out_writes_bytes_(S
     {
         return 0;
     }
-    return RawHypercall(VT_HC_READ_PHYS_MEM, PhysAddr, (ULONG64)Buffer, (ULONG64)Size);
+    return RawHypercall(VT_HC_READ_PHYS_MEM, (ULONG64)Buffer, PhysAddr, (ULONG64)Size);
 }
 
 ULONG64 VtEngine::WritePhysicalMemory(_In_ ULONG64 PhysAddr, _In_reads_bytes_(Size) const VOID *Buffer, _In_ ULONG Size)

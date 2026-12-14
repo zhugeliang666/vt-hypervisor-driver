@@ -1,6 +1,6 @@
 .code
 
-vm segment
+vm segment align(16) 'CODE'
 
 ?vmx_vmcall@hv@@YA_KAEAUhypercall_input@1@@Z proc
   push rbx

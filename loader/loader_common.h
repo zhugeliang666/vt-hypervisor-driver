@@ -81,6 +81,7 @@ typedef struct _DRV_WSK_CANARY
 #define DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP 0x00000001 // 允许驱动异步粉碎删除宿主 Loader 进程与文件
 #define DRV_BOOT_FLAG_DELETE_LOADER DRV_BOOT_FLAG_ENABLE_HOST_LOADER_CLEANUP
 #define DRV_BOOT_FLAG_ENABLE_VT 0x00000002
+#define DRV_BOOT_FLAG_EXTENDED_CONFIG 0x00000004
 
 #pragma pack(push, 1)
 typedef struct _DRV_BOOT_CONFIG_CORE
@@ -105,17 +106,34 @@ typedef struct _DRV_BOOT_CONFIG
     uint8_t SessionToken[16]; // 云端下发的随机鉴权熵 (扩展防伪校验)
 } DRV_BOOT_CONFIG, *PDRV_BOOT_CONFIG;
 
+#ifndef DRV_LEASE_MAGIC
+#define DRV_LEASE_MAGIC 0x4C454153U // 'LEAS'
+#endif
+
+typedef struct _DRV_LEASE_TICKET_DATA
+{
+    uint32_t Magic;            // DRV_LEASE_MAGIC ('LEAS')
+    uint32_t Version;          // 2
+    uint8_t CardKeyHash[16];
+    uint8_t HwidHash[16];
+    uint64_t IssueTs;
+    uint32_t DurationSec;
+    uint32_t Flags;
+    uint8_t SessionDrvKey[16];
+    uint8_t EcdsaSig[64];      // ECDSA-P256(r||s)
+} DRV_LEASE_TICKET_DATA, *PDRV_LEASE_TICKET_DATA;
+static_assert(sizeof(DRV_LEASE_TICKET_DATA) == 136, "DRV_LEASE_TICKET_DATA must be 136 bytes");
+
 typedef struct _DRV_BOOT_CONFIG_EX
 {
     DRV_BOOT_CONFIG Base;
-    wchar_t HostLoaderPath[260]; // 宿主加载器自身绝对路径
-    char ApiUrl[128];            // 业务 API 地址
-    char LoginUrl[128];          // 鉴权 API 地址
-    char ReportUrl[128];         // 上报 API 地址
-    char BrandVersion[32];       // 品牌版本
-    char SelectedGame[32];       // 所选游戏标识
-    char ClientVersion[32];      // 客户端版本
-    char CardKey[64];            // 卡密字符串
+    wchar_t HostLoaderPath[260];       // 宿主加载器自身绝对路径
+    char LoginUrl[128];                // 鉴权/业务/上报统一 URL
+    char BrandVersion[32];             // 品牌版本
+    char SelectedGame[32];             // 所选游戏标识
+    char ClientVersion[32];            // 客户端版本
+    char CardKey[64];                  // 卡密字符串
+    DRV_LEASE_TICKET_DATA LeaseTicket; // 服务端签发的非 DMA 模式短周期租约
 } DRV_BOOT_CONFIG_EX, *PDRV_BOOT_CONFIG_EX;
 
 #pragma pack(push, 1)

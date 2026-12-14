@@ -88,7 +88,7 @@ static volatile LONG s_TopmostBusy = 0;
 static __forceinline ULONG64 ReadVolatileU64(const volatile MK_U64 *p)
 {
     ULONG64 v = *p;
-    _ReadWriteBarrier();
+    MemoryBarrier();
     return v;
 }
 
@@ -384,7 +384,7 @@ static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
 
     MK_SHM_LANE_REQ localReq = {};
     ShmCopyMem(&localReq, (const VOID *)&ctrl->Req, sizeof(localReq));
-    _ReadWriteBarrier();
+    MemoryBarrier();
 
     ULONG64 t0 = QueryNow100ns();
     NTSTATUS status = STATUS_SUCCESS;
@@ -862,9 +862,9 @@ static VOID ExecuteLaneRequest(MK_SHM_CHANNEL *ch, ULONG laneIdx)
     ctrl->Rsp.Val0 = val0;
     ctrl->Rsp.Val1 = val1;
     ctrl->Rsp.ProcUs = dt100ns / 10ULL;
-    _ReadWriteBarrier();
+    MemoryBarrier();
     ctrl->Rsp.AckSeq = reqSeq;
-    _ReadWriteBarrier();
+    MemoryBarrier();
 
     if (((ctrl->WaiterState != 0) || (localReq.Flags & MK_SHM_FLAG_NEED_DONE_EVT)) && ch->pDoneEvents[laneIdx] &&
         g_pGlobalUserVar && g_pGlobalUserVar->Func.KeSetEvent)
@@ -1323,6 +1323,9 @@ static NTSTATUS HandleMailboxConnect(
         uv->Func.ObfDereferenceObject(pClientProc);
         return STATUS_ACCESS_DENIED;
     }
+#else
+    if (hasBootCfg)
+        (VOID)Auth::ActivatePrimarySession(clientPid, cookie, &cfgEx);
 #endif
     RtlSecureZeroMemory(&cfgEx, sizeof(cfgEx));
 
@@ -1410,7 +1413,7 @@ static VOID CtrlWorkerThreadRoutine(PVOID Context)
                 wakeH[l] = mb->WakeEventHandles[l];
                 doneH[l] = mb->DoneEventHandles[l];
             }
-            _ReadWriteBarrier();
+            MemoryBarrier();
 
             NTSTATUS cmdSt = STATUS_INVALID_PARAMETER;
             ULONG64 outCookie = 0;
@@ -1448,9 +1451,9 @@ static VOID CtrlWorkerThreadRoutine(PVOID Context)
             mb->OutCookie = outCookie;
             mb->OutLaneCount = outLanes;
             mb->MaxBatchItems = MK_SHM_MAX_BATCH_ITEMS;
-            _ReadWriteBarrier();
+            MemoryBarrier();
             mb->AckSeq = seq;
-            _ReadWriteBarrier();
+            MemoryBarrier();
 
             if (s_pCtrlAckEvent && uv && uv->Func.KeSetEvent)
                 uv->Func.KeSetEvent(s_pCtrlAckEvent, IO_NO_INCREMENT, FALSE);
@@ -1606,7 +1609,7 @@ NTSTATUS Shm::Initialize(_In_opt_ PDRIVER_OBJECT pDriverObj, _In_ MACHENIKE_KERN
     s_pCtrlView->Version = MK_SHM_CTRL_VERSION;
     s_pCtrlView->Flags = (ENABLE_AUTH == 0) ? 1U : 0U;
     s_pCtrlView->DriverBootId = s_DriverBootId;
-    _ReadWriteBarrier();
+    MemoryBarrier();
     s_pCtrlView->DriverState = MK_DRV_STATE_READY;
 
     _InterlockedExchange(&s_CtrlStopFlag, 0);
