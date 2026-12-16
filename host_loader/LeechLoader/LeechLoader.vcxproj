@@ -33,7 +33,7 @@
     <RootNamespace>LeechLoader</RootNamespace>
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <!-- 自定义 LLVM 路径（含混淆 pass），必须在 Import 之前设置 -->
-    <LLVMInstallDir>E:\Project\llvm-msvc-ex\install-release-64</LLVMInstallDir>
+    <LLVMInstallDir>E:\Project\toolchain\llvm-msvc-ex\install-release-64</LLVMInstallDir>
     <LLVMToolsVersion>777</LLVMToolsVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -116,18 +116,18 @@
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <OutDir>$(ProjectDir)..\..\bin\</OutDir>
-    <IncludePath>E:\Project\vcpkg\installed\x64-windows-static\include;$(IncludePath)</IncludePath>
-    <LibraryPath>E:\Project\vcpkg\installed\x64-windows-static\debug\lib;$(LibraryPath)</LibraryPath>
+    <IncludePath>E:\Project\toolchain\vcpkg\installed\x64-windows-static\include;$(IncludePath)</IncludePath>
+    <LibraryPath>E:\Project\toolchain\vcpkg\installed\x64-windows-static\debug\lib;$(LibraryPath)</LibraryPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <OutDir>$(ProjectDir)..\..\bin\</OutDir>
-    <IncludePath>E:\Project\vcpkg\installed\x64-windows-static\include;$(IncludePath)</IncludePath>
-    <LibraryPath>E:\Project\vcpkg\installed\x64-windows-static\lib;$(LibraryPath)</LibraryPath>
+    <IncludePath>E:\Project\toolchain\vcpkg\installed\x64-windows-static\include;$(IncludePath)</IncludePath>
+    <LibraryPath>E:\Project\toolchain\vcpkg\installed\x64-windows-static\lib;$(LibraryPath)</LibraryPath>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release_No_LLVM|x64'">
     <OutDir>$(ProjectDir)..\..\bin\</OutDir>
-    <IncludePath>E:\Project\vcpkg\installed\x64-windows-static\include;$(IncludePath)</IncludePath>
-    <LibraryPath>E:\Project\vcpkg\installed\x64-windows-static\lib;$(LibraryPath)</LibraryPath>
+    <IncludePath>E:\Project\toolchain\vcpkg\installed\x64-windows-static\include;$(IncludePath)</IncludePath>
+    <LibraryPath>E:\Project\toolchain\vcpkg\installed\x64-windows-static\lib;$(LibraryPath)</LibraryPath>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
     <ClCompile>
@@ -196,8 +196,8 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
-      <ClangClExecutable>E:\Project\llvm-msvc-ex\install-release-64\bin\clang-cl.exe</ClangClExecutable>
-      <LldLinkExecutable>E:\Project\llvm-msvc-ex\install-release-64\bin\lld-link.exe</LldLinkExecutable>
+      <ClangClExecutable>E:\Project\toolchain\llvm-msvc-ex\install-release-64\bin\clang-cl.exe</ClangClExecutable>
+      <LldLinkExecutable>E:\Project\toolchain\llvm-msvc-ex\install-release-64\bin\lld-link.exe</LldLinkExecutable>
       <AdditionalOptions>/utf-8 -Wno-inconsistent-dllimport /wd4273 /wd26819 -mllvm --string-obfus -mllvm --const-obfus -mllvm --sub -mllvm --bcf -mllvm --bcf_prob=20 -mllvm --mba-subs -mllvm --mba-prob=20 -mllvm --bcf_loop=1 %(AdditionalOptions)</AdditionalOptions>
       <Optimization>MaxSpeed</Optimization>
     </ClCompile>
@@ -240,6 +240,7 @@
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="BsodCollector.cpp" />
     <ClCompile Include="language.cpp" />
     <ClCompile Include="LeechLoader.cpp" />
     <ClCompile Include="socket.cpp" />
@@ -248,6 +249,7 @@
     <ClCompile Include="lc_winapi_import.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BsodCollector.h" />
     <ClInclude Include="protocol.h" />
     <ClInclude Include="byte_utils.hpp" />
     <ClInclude Include="common.h" />

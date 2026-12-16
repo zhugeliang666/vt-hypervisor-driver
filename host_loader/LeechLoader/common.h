@@ -65,6 +65,7 @@ void DbgLog(const char *fmt, ...);
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
@@ -139,6 +140,7 @@ struct global_var
     std::string report_url;
 
     bool enable_delete_loader = true; // 传入驱动的启动特性开关：是否在上线后自粉碎删除宿主 Loader
+    std::mutex stateMutex;            // 保护 gVar 与 Environment::Current 跨线程并发读写
 };
 
 extern global_var gVar;

@@ -2,6 +2,7 @@
 //
 #include "common.h"
 #include "protocol.h"
+#include "BsodCollector.h"
 
 
 using namespace std;
@@ -157,9 +158,12 @@ int wmain(int argc, wchar_t *argv[])
     // ────────────────────────────────────────────────────────────
 
     char strKey[] = {'f', 'u', 'c', 'k', 'n', 'a', 'r', 'a', 'k', 'a', 'e', 'v', 'e', 'r', 'y', 'd', 'a', 'y', '\0'};
-    gVar.encrypted_key_static = strKey;
-    gVar.bLogged = false;
-    gVar.app_id = GenerateRandomID16();
+    {
+        std::lock_guard<std::mutex> lk(gVar.stateMutex);
+        gVar.encrypted_key_static = strKey;
+        gVar.bLogged = false;
+        gVar.app_id = GenerateRandomID16();
+    }
     DBG("[Init] Generated AppId: %s", gVar.app_id.c_str());
 
     // 默认初始模式，后续在 TCP 握手时动态接收配置
@@ -171,9 +175,11 @@ int wmain(int argc, wchar_t *argv[])
 
     if (InitConfig() == FALSE)
     {
+        BsodCollector::Shutdown();
         system("pause");
         return FALSE;
     }
+    BsodCollector::Shutdown();
     return TRUE;
 }
 
@@ -577,8 +583,12 @@ BOOL InitConfig()
 
 DLL_EXPORT const char *GetApiUrl()
 {
-    const char *ret = Environment::Current.api.c_str();
-    return ret;
+    static thread_local std::string tlApi;
+    {
+        std::lock_guard<std::mutex> lk(gVar.stateMutex);
+        tlApi = Environment::Current.api;
+    }
+    return tlApi.c_str();
 }
 
 DLL_EXPORT int getConnectMode()

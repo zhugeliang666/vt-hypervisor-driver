@@ -1,5 +1,6 @@
 ﻿#include "common.h"
 #include "protocol.h"
+#include "BsodCollector.h"
 using namespace std;
 #include <chrono>
 #include <random>
@@ -567,38 +568,56 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
             return true;
         }
         const auto *req = reinterpret_cast<const HSTV_LOGIN_REQ *>(data);
-        gVar.slogin_data.card_key = req->CardKey;
-        gVar.slogin_data.client_signature = req->Hwid;
-        gVar.brand_version = req->BrandVersion;
-        gVar.selected_game = req->SelectedGame;
-        gVar.client_version = req->ClientVersion;
-        gVar.curAppVersion = req->ClientVersion;
-        gVar.connection_port = std::to_string(req->ConnectPort);
+        std::string bsodApiBase, bsodCardKey, bsodHwid, bsodAppVer;
+        {
+            std::lock_guard<std::mutex> lk(gVar.stateMutex);
+            gVar.slogin_data.card_key = req->CardKey;
+            gVar.slogin_data.client_signature = req->Hwid;
+            gVar.brand_version = req->BrandVersion;
+            gVar.selected_game = req->SelectedGame;
+            gVar.client_version = req->ClientVersion;
+            gVar.curAppVersion = req->ClientVersion;
+            gVar.connection_port = std::to_string(req->ConnectPort);
 
-        if (req->ConnectMode > 0)
-        {
-            gVar.connection_mode = req->ConnectMode;
+            if (req->ConnectMode > 0)
+            {
+                gVar.connection_mode = req->ConnectMode;
+            }
+            if (req->DriverMode > 0)
+            {
+                gVar.driver_mode = req->DriverMode;
+            }
+            if (req->ApiUrl[0] != '\0')
+            {
+                Environment::Current.api = req->ApiUrl;
+                Environment::Current.api_url = req->ApiUrl;
+                gVar.api_url = req->ApiUrl;
+            }
+            if (req->LoginUrl[0] != '\0')
+            {
+                Environment::Current.login_url = req->LoginUrl;
+                gVar.login_url = req->LoginUrl;
+            }
+            if (req->ReportUrl[0] != '\0')
+            {
+                Environment::Current.report = req->ReportUrl;
+                Environment::Current.report_url = req->ReportUrl;
+                gVar.report_url = req->ReportUrl;
+            }
+
+            bsodApiBase = !Environment::Current.api_url.empty()
+                              ? Environment::Current.api_url
+                              : (!Environment::Current.login_url.empty() ? Environment::Current.login_url : Environment::Current.api);
+            bsodCardKey = gVar.slogin_data.card_key;
+            bsodHwid = gVar.slogin_data.client_signature;
+            bsodAppVer = !gVar.client_version.empty() ? gVar.client_version : std::string(HOST_LOADER_VERSION);
         }
-        if (req->DriverMode > 0)
+
+        // 收到有效 API 地址后：异步补发启动早期暂存异常告警 + 启动宿主机 BSOD Minidump 扫描上报
+        if (!bsodApiBase.empty())
         {
-            gVar.driver_mode = req->DriverMode;
-        }
-        if (req->ApiUrl[0] != '\0')
-        {
-            Environment::Current.api = req->ApiUrl;
-            Environment::Current.api_url = req->ApiUrl;
-            gVar.api_url = req->ApiUrl;
-        }
-        if (req->LoginUrl[0] != '\0')
-        {
-            Environment::Current.login_url = req->LoginUrl;
-            gVar.login_url = req->LoginUrl;
-        }
-        if (req->ReportUrl[0] != '\0')
-        {
-            Environment::Current.report = req->ReportUrl;
-            Environment::Current.report_url = req->ReportUrl;
-            gVar.report_url = req->ReportUrl;
+            Reporter::FlushPending();
+            BsodCollector::Start(bsodApiBase, bsodCardKey, bsodHwid, bsodAppVer);
         }
 
         std::string mode_str = "Unknown";
@@ -646,6 +665,7 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
     {
         ConsoleLog(L10N("system.preparing_close"), Log_Success);
         SendBinaryAck(clientSock, HSTV_CMD_CLOSE_LOADER_ACK, 0, "success");
+        BsodCollector::Shutdown();
         Sleep(2000);
         TerminateProcess(GetCurrentProcess(), 0);
         VMProtectEnd();
@@ -726,6 +746,7 @@ static bool HandleBinaryCommand(SOCKET clientSock, sockaddr_in clientAddr, const
     case HSTV_CMD_LEECHAGENT_CLOSE_REQ:
     {
         SendBinaryAck(clientSock, HSTV_CMD_LEECHAGENT_CLOSE_ACK, 0, "success");
+        BsodCollector::Shutdown();
         Sleep(1000);
         TerminateProcess(GetCurrentProcess(), 0);
         VMProtectEnd();
@@ -867,31 +888,48 @@ void handle_client(SOCKET clientSock, sockaddr_in clientAddr)
                 return;
             }
 
-            gVar.driver_mode = req.DriverMode;
-            gVar.connection_mode = req.ConnectMode;
-            if (req.ApiUrl[0] != '\0')
+            std::string bsodApiBase, bsodCardKey, bsodHwid, bsodAppVer;
             {
-                Environment::Current.api = req.ApiUrl;
-                Environment::Current.api_url = req.ApiUrl;
-                gVar.api_url = req.ApiUrl;
-            }
-            if (req.LoginUrl[0] != '\0')
-            {
-                Environment::Current.login_url = req.LoginUrl;
-                gVar.login_url = req.LoginUrl;
-            }
-            if (req.ReportUrl[0] != '\0')
-            {
-                Environment::Current.report = req.ReportUrl;
-                Environment::Current.report_url = req.ReportUrl;
-                gVar.report_url = req.ReportUrl;
-            }
-            if (req.CardKey[0] != '\0')
-            {
-                gVar.slogin_data.card_key = req.CardKey;
+                std::lock_guard<std::mutex> lk(gVar.stateMutex);
+                gVar.driver_mode = req.DriverMode;
+                gVar.connection_mode = req.ConnectMode;
+                if (req.ApiUrl[0] != '\0')
+                {
+                    Environment::Current.api = req.ApiUrl;
+                    Environment::Current.api_url = req.ApiUrl;
+                    gVar.api_url = req.ApiUrl;
+                }
+                if (req.LoginUrl[0] != '\0')
+                {
+                    Environment::Current.login_url = req.LoginUrl;
+                    gVar.login_url = req.LoginUrl;
+                }
+                if (req.ReportUrl[0] != '\0')
+                {
+                    Environment::Current.report = req.ReportUrl;
+                    Environment::Current.report_url = req.ReportUrl;
+                    gVar.report_url = req.ReportUrl;
+                }
+                if (req.CardKey[0] != '\0')
+                {
+                    gVar.slogin_data.card_key = req.CardKey;
+                }
+
+                bsodApiBase = !Environment::Current.api_url.empty()
+                                  ? Environment::Current.api_url
+                                  : (!Environment::Current.login_url.empty() ? Environment::Current.login_url : Environment::Current.api);
+                bsodCardKey = gVar.slogin_data.card_key;
+                bsodHwid = gVar.slogin_data.client_signature;
+                bsodAppVer = !gVar.client_version.empty() ? gVar.client_version : std::string(HOST_LOADER_VERSION);
             }
             DBG("[DriverStart] Starting deployment with DriverMode=%u, ConnectMode=%u, ApiUrl=%s, LoginUrl=%s, ReportUrl=%s, CardKey=%.16s...",
-                req.DriverMode, req.ConnectMode, req.ApiUrl, req.LoginUrl, req.ReportUrl, gVar.slogin_data.card_key.c_str());
+                req.DriverMode, req.ConnectMode, req.ApiUrl, req.LoginUrl, req.ReportUrl, bsodCardKey.c_str());
+
+            if (!bsodApiBase.empty())
+            {
+                Reporter::FlushPending();
+                BsodCollector::Start(bsodApiBase, bsodCardKey, bsodHwid, bsodAppVer);
+            }
 
             // 解析登录时从控制端传入的指定通信端口
             uint16_t targetPort = 0;
