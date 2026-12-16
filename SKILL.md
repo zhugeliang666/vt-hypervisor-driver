@@ -31,7 +31,7 @@ description: Windows Intel VT-x/AMD-V 虚拟化驱动与双机加载全栈工程
 | **`VtBootstrapDriver`** | [`vt/VtBootstrapDriver/VtBootstrapDriver.vcxproj`](vt/VtBootstrapDriver/VtBootstrapDriver.vcxproj) | 驱动 (`bin\vt\VtBootstrapDriver.sys`) | 三合一引导驱动，内嵌打包并映射展开 `VtHypervisor`/`VtResidentPayload`/主驱动 |
 | **`loader`** | [`loader/loader.vcxproj`](loader/loader.vcxproj) | R3 应用 (`loader.exe`) | 本地加载器（`CreateFile` 内存锚点激活与测试控制） |
 | **`DebugShellcode`** | [`DebugShellcode/DebugShellcode.vcxproj`](DebugShellcode/DebugShellcode.vcxproj) | R3 载荷 | 注入态 R3 Shellcode，经 `generate_embed.py` 生成 `Stealth/DebugShellcodeImage.h` |
-| **`LeechLoader`** | [`host_loader/LeechLoader/LeechLoader.vcxproj`](host_loader/LeechLoader/LeechLoader.vcxproj) | R3 应用 (`LeechLoader.exe`) | 宿主双模加载器（支持 `Release` LLVM 混淆与 `Release_No_LLVM`） |
+| **`LeechLoader`** | [`host_loader/LeechLoader/LeechLoader.vcxproj`](host_loader/LeechLoader/LeechLoader.vcxproj) | R3 应用 (`LeechLoader.exe`) | 宿主双模加载器（标准 MSVC `v143`，已去除 LLVM 混淆） |
 
 ### 2. 11 个子 Skill 路由表
 | 分类 | Skill 路径 | 主题与用途 |

@@ -706,7 +706,7 @@ bool LoadKernelDriverService(const std::wstring &serviceName, const std::wstring
     return true;
 }
 
-bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode, uint16_t port, const uint8_t token[16])
+__declspec(noinline) bool DeployKernelDriver(std::string &failReason, int connectMode, int driverMode, uint16_t port, const uint8_t token[16])
 {
     VMProtectBeginUltra("DeployKernelDriver");
     DBG("[DriverDeploy] Starting kernel driver deployment (DriverMode=%d, 1=Service, 2=PTE-Remap, ConnectMode=%d, Port=%u)...", driverMode, connectMode, port);
@@ -1011,7 +1011,7 @@ static void SetupUserPayloadAnchor(uint32_t devToken, const DRV_BOOT_CONFIG_EX &
     Host_Rc4Crypt(g_UserAnchor.CipherData, sizeof(DRV_BOOT_CONFIG_EX), key, sizeof(key));
 }
 
-bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int port, const uint8_t token[16], uint16_t &outPort, const DRV_LEASE_TICKET_DATA *leaseTicket)
+__declspec(noinline) bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int port, const uint8_t token[16], uint16_t &outPort, const DRV_LEASE_TICKET_DATA *leaseTicket)
 {
     VMProtectBeginUltra("VerifyAndActivateDriver");
     struct AnchorWiper

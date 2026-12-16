@@ -19,7 +19,7 @@ echo ========================================
 echo Please select build configuration:
 echo 1. Debug x64 (Standard Debug)
 echo 2. Release_No_LLVM x64 (No Obfuscation Release)
-echo 3. Release x64 (OLLVM Obfuscated Release)
+echo 3. Release x64 (Standard MSVC Release)
 echo ========================================
 set /p CHOICE="Enter choice (1-3) [Default 1]: "
 

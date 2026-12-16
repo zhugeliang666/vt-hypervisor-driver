@@ -603,7 +603,7 @@ bool SendBinaryAck(SOCKET clientSock, uint16_t cmd, uint32_t status, const char 
 /**
  * @brief 方案2纯二进制命令帧分发处理中心 (彻底抹除明文伪 XML 标签字符串)
  */
-static bool HandleBinaryCommand(SocketGuard &sockGuard, sockaddr_in clientAddr, const uint8_t *data, size_t size)
+static __declspec(noinline) bool HandleBinaryCommand(SocketGuard &sockGuard, sockaddr_in clientAddr, const uint8_t *data, size_t size)
 {
     SOCKET clientSock = sockGuard.sock;
     VMProtectBeginUltra("HandleBinaryCommand");

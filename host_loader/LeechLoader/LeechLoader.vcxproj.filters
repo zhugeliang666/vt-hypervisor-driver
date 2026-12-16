@@ -27,9 +27,6 @@
     <ClCompile Include="socket.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
-    <ClCompile Include="protocol.h">
-      <Filter>头文件</Filter>
-    </ClCompile>
     <ClCompile Include="language.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -69,6 +66,12 @@
       <Filter>头文件</Filter>
     </ClInclude>
     <ClInclude Include="lc_winapi.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="protocol.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
+    <ClInclude Include="cave_mapper.h">
       <Filter>头文件</Filter>
     </ClInclude>
   </ItemGroup>

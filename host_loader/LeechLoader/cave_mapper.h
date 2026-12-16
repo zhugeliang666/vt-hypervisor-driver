@@ -1092,7 +1092,7 @@ static bool RestoreWhqlDefaultBranch_Cave(
 // Core Export: MapDriverViaCave
 // ============================================================================
 
-inline bool MapDriverViaCave(
+__declspec(noinline) inline bool MapDriverViaCave(
     const std::vector<uint8_t>& rawDriverBuf,
     const wchar_t* triggerDrvName       = L"Machenike.sys",
     const wchar_t* preferredHostDrvName = L"nvlddmkm.sys",
