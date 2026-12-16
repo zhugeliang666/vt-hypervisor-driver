@@ -240,6 +240,7 @@
     </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="BsodCollector.cpp" />
     <ClCompile Include="language.cpp" />
     <ClCompile Include="LeechLoader.cpp" />
     <ClCompile Include="socket.cpp" />
@@ -248,6 +249,7 @@
     <ClCompile Include="lc_winapi_import.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BsodCollector.h" />
     <ClInclude Include="protocol.h" />
     <ClInclude Include="byte_utils.hpp" />
     <ClInclude Include="common.h" />

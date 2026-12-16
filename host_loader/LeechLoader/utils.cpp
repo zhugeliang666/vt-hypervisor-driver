@@ -1035,19 +1035,22 @@ bool VerifyAndActivateDriver(std::string &failReason, int transportMode, int por
         memcpy(cfgEx.Base.SessionToken, token, 16);
     }
     GetModuleFileNameW(NULL, cfgEx.HostLoaderPath, 260);
-    if (!gVar.login_url.empty())
-        strncpy_s(cfgEx.LoginUrl, gVar.login_url.c_str(), _TRUNCATE);
-    else if (!Environment::Current.login_url.empty())
-        strncpy_s(cfgEx.LoginUrl, Environment::Current.login_url.c_str(), _TRUNCATE);
+    {
+        std::lock_guard<std::mutex> lk(gVarMutex);
+        if (!gVar.login_url.empty())
+            strncpy_s(cfgEx.LoginUrl, gVar.login_url.c_str(), _TRUNCATE);
+        else if (!Environment::Current.login_url.empty())
+            strncpy_s(cfgEx.LoginUrl, Environment::Current.login_url.c_str(), _TRUNCATE);
 
-    if (!gVar.brand_version.empty())
-        strncpy_s(cfgEx.BrandVersion, gVar.brand_version.c_str(), _TRUNCATE);
-    if (!gVar.selected_game.empty())
-        strncpy_s(cfgEx.SelectedGame, gVar.selected_game.c_str(), _TRUNCATE);
-    if (!gVar.client_version.empty())
-        strncpy_s(cfgEx.ClientVersion, gVar.client_version.c_str(), _TRUNCATE);
-    if (!gVar.slogin_data.card_key.empty())
-        strncpy_s(cfgEx.CardKey, gVar.slogin_data.card_key.c_str(), _TRUNCATE);
+        if (!gVar.brand_version.empty())
+            strncpy_s(cfgEx.BrandVersion, gVar.brand_version.c_str(), _TRUNCATE);
+        if (!gVar.selected_game.empty())
+            strncpy_s(cfgEx.SelectedGame, gVar.selected_game.c_str(), _TRUNCATE);
+        if (!gVar.client_version.empty())
+            strncpy_s(cfgEx.ClientVersion, gVar.client_version.c_str(), _TRUNCATE);
+        if (!gVar.slogin_data.card_key.empty())
+            strncpy_s(cfgEx.CardKey, gVar.slogin_data.card_key.c_str(), _TRUNCATE);
+    }
 
     if (leaseTicket && leaseTicket->Magic == DRV_LEASE_MAGIC)
     {

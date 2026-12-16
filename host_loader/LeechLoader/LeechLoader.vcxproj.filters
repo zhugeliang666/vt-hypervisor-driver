@@ -15,6 +15,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="BsodCollector.cpp">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="LeechLoader.cpp">
       <Filter>源文件</Filter>
     </ClCompile>
@@ -38,6 +41,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="BsodCollector.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
     <ClInclude Include="byte_utils.hpp">
       <Filter>头文件</Filter>
     </ClInclude>

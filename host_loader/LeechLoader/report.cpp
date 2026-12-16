@@ -2,6 +2,7 @@
 #include "report.h"
 #include "protocol.h"
 #include <winhttp.h>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <cstdarg>
@@ -74,6 +75,11 @@ struct DEDUP_ENTRY
 static DEDUP_ENTRY s_DedupTable[REPORT_DEDUP_SLOTS] = {};
 static std::mutex s_DedupMutex;
 static uint32_t s_DedupSlotIndex = 0;
+
+// 启动早期 api_url 未就绪时的有界异常缓存队列（上限 16 条）
+static constexpr size_t kMaxPendingReports = 16;
+static std::mutex s_PendingMutex;
+static std::deque<Reporter::ReportSnapshot> s_PendingReports;
 
 uint64_t Reporter::ComputeFingerprint(const char *cardKey, const char *functionName, uint32_t status)
 {
@@ -448,57 +454,26 @@ bool Reporter::SendWinHttpPost(const std::string &url, const std::string &postDa
     return result;
 }
 
-bool Reporter::PostToBackendWithSnapshot(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs,
-                                         const std::string &cardKey, const std::string &brandVer, const std::string &gameName,
-                                         const std::string &appVer, const std::string &loginUrl)
+std::string Reporter::UrlEncode(const std::string &input)
 {
-    try
+    static const char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(input.size() * 3);
+    for (unsigned char ch : input)
     {
-        std::string hexStr = bytes::StrToHex(plainText);
-        std::string encHex = EncryptDataHex(hexStr, REPORT_SECRET_KEY);
-
-        char hexStatus[32] = {0};
-        snprintf(hexStatus, sizeof(hexStatus), "0x%08X", statusCode);
-
-        std::string postData = "h=" + UrlEncode(encHex) +
-                               "&functionName=" + UrlEncode(functionName) +
-                               "&status=" + UrlEncode(hexStatus) +
-                               "&CardKey=" + UrlEncode(cardKey) +
-                               "&brand=" + UrlEncode(brandVer) +
-                               "&game=" + UrlEncode(gameName) +
-                               "&version=" + UrlEncode(appVer) +
-                               "&loaderVer=" + UrlEncode(HOST_LOADER_VERSION);
-
-        std::string baseUrl = loginUrl;
-        if (baseUrl.empty())
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~')
         {
-            return false;
+            out.push_back(static_cast<char>(ch));
         }
-
-        while (!baseUrl.empty() && (baseUrl.back() == '/' || baseUrl.back() == '\\'))
+        else
         {
-            baseUrl.pop_back();
+            out.push_back('%');
+            out.push_back(kHex[(ch >> 4) & 0x0F]);
+            out.push_back(kHex[ch & 0x0F]);
         }
-        constexpr const char *kTgPath = "/api/tg";
-        constexpr size_t kTgPathLen = 7;
-        std::string targetUrl = (baseUrl.size() >= kTgPathLen && baseUrl.compare(baseUrl.size() - kTgPathLen, kTgPathLen, kTgPath) == 0)
-            ? baseUrl
-            : (baseUrl + kTgPath);
-
-        DBG("[Reporter] Posting exception to: %s (fn: %s, status: %s)", targetUrl.c_str(), functionName.c_str(), hexStatus);
-        return SendWinHttpPost(targetUrl, postData, timeoutMs);
     }
-    catch (...)
-    {
-        return false;
-    }
-}
-
-bool Reporter::PostToBackend(const std::string &plainText, const std::string &functionName, uint32_t statusCode, uint32_t timeoutMs)
-{
-    ReportSnapshot snap = CaptureReportSnapshot();
-    return PostToBackendWithSnapshot(plainText, functionName, statusCode, timeoutMs,
-                                     snap.cardKey, snap.brandVer, snap.gameName, snap.appVer, snap.loginUrl);
+    return out;
 }
 
 static std::string EscapeHtml(const char *s)
@@ -563,29 +538,164 @@ static std::string BuildReportCard(const char *gameName, const char *appVer, con
     return card;
 }
 
-void Reporter::Report(const char *functionName, uint32_t statusCode, const char *extraDetail)
+Reporter::ReportSnapshot Reporter::BuildSnapshot(const char *functionName, uint32_t statusCode, const char *extraDetail)
 {
-    const char *fn = functionName ? functionName : "UnknownRoutine";
-    ReportSnapshot snap = CaptureReportSnapshot();
+    ReportSnapshot snap;
+    snap.functionName = functionName ? functionName : "UnknownRoutine";
+    snap.statusCode = statusCode;
 
-    uint64_t fp = ComputeFingerprint(snap.cardKey.c_str(), fn, statusCode);
-    if (!ShouldReport(fp, 60000))
     {
-        return;
+        std::lock_guard<std::mutex> lock(gVarMutex);
+        snap.cardKey = !gVar.slogin_data.card_key.empty() ? gVar.slogin_data.card_key : "N/A";
+        snap.brandVer = !gVar.brand_version.empty() ? gVar.brand_version : "DEFAULT";
+        snap.gameName = !gVar.selected_game.empty() ? gVar.selected_game : "DEFAULT";
+        snap.appVer = !gVar.client_version.empty() ? gVar.client_version : (!gVar.curAppVersion.empty() ? gVar.curAppVersion : "1.0");
+        if (!Environment::Current.login_url.empty())
+            snap.apiBase = Environment::Current.login_url;
+        else if (!gVar.login_url.empty())
+            snap.apiBase = gVar.login_url;
     }
 
     const char *statusDesc = GetStatusSemantic(statusCode);
     const char *detail = (extraDetail && extraDetail[0] != '\0') ? extraDetail : "无详细错误描述";
 
-    std::string formattedText = BuildReportCard(snap.gameName.c_str(), snap.appVer.c_str(), snap.brandVer.c_str(),
-                                                snap.cardKey.c_str(), fn, statusCode, statusDesc, detail);
-    std::string fnStr = fn;
+    snap.plainText = BuildReportCard(snap.gameName.c_str(), snap.appVer.c_str(), snap.brandVer.c_str(),
+                                     snap.cardKey.c_str(), snap.functionName.c_str(), statusCode, statusDesc, detail);
+    return snap;
+}
+
+void Reporter::EnqueuePending(ReportSnapshot &&snapshot)
+{
+    std::lock_guard<std::mutex> lock(s_PendingMutex);
+    if (s_PendingReports.size() >= kMaxPendingReports)
+    {
+        s_PendingReports.pop_front();
+    }
+    s_PendingReports.push_back(std::move(snapshot));
+}
+
+bool Reporter::PostSnapshot(const ReportSnapshot &snapshot, uint32_t timeoutMs)
+{
+    try
+    {
+        std::string baseUrl = snapshot.apiBase;
+        while (!baseUrl.empty() && (baseUrl.back() == '/' || baseUrl.back() == '\\' || baseUrl.back() == ' ' || baseUrl.back() == '\t'))
+        {
+            baseUrl.pop_back();
+        }
+        if (baseUrl.empty())
+        {
+            return false;
+        }
+
+        std::string hexStr = bytes::StrToHex(snapshot.plainText);
+        std::string encHex = EncryptDataHex(hexStr, REPORT_SECRET_KEY);
+
+        char hexStatus[32] = {0};
+        snprintf(hexStatus, sizeof(hexStatus), "0x%08X", snapshot.statusCode);
+
+        std::string postData = "h=" + UrlEncode(encHex) +
+                               "&functionName=" + UrlEncode(snapshot.functionName) +
+                               "&status=" + UrlEncode(hexStatus) +
+                               "&CardKey=" + UrlEncode(snapshot.cardKey) +
+                               "&brand=" + UrlEncode(snapshot.brandVer) +
+                               "&game=" + UrlEncode(snapshot.gameName) +
+                               "&version=" + UrlEncode(snapshot.appVer) +
+                               "&loaderVer=" + UrlEncode(HOST_LOADER_VERSION);
+
+        constexpr const char *kTgPath = "/api/tg";
+        constexpr size_t kTgPathLen = 7;
+        std::string targetUrl = (baseUrl.size() >= kTgPathLen && baseUrl.compare(baseUrl.size() - kTgPathLen, kTgPathLen, kTgPath) == 0)
+            ? baseUrl
+            : (baseUrl + kTgPath);
+
+        DBG("[Reporter] Posting exception to: %s (fn: %s, status: %s)", targetUrl.c_str(), snapshot.functionName.c_str(), hexStatus);
+        return SendWinHttpPost(targetUrl, postData, timeoutMs);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
+void Reporter::FlushPending()
+{
+    std::string apiBase;
+    std::string cardKey;
+    std::string brandVer;
+    std::string gameName;
+    std::string appVer;
+    {
+        std::lock_guard<std::mutex> lock(gVarMutex);
+        if (!Environment::Current.login_url.empty())
+            apiBase = Environment::Current.login_url;
+        else if (!gVar.login_url.empty())
+            apiBase = gVar.login_url;
+
+        cardKey = gVar.slogin_data.card_key;
+        brandVer = gVar.brand_version;
+        gameName = gVar.selected_game;
+        appVer = !gVar.client_version.empty() ? gVar.client_version : gVar.curAppVersion;
+    }
+
+    if (apiBase.empty())
+    {
+        return;
+    }
+
+    std::deque<ReportSnapshot> batch;
+    {
+        std::lock_guard<std::mutex> lock(s_PendingMutex);
+        if (s_PendingReports.empty())
+        {
+            return;
+        }
+        batch.swap(s_PendingReports);
+    }
+
+    for (auto &item : batch)
+    {
+        item.apiBase = apiBase;
+        if (item.cardKey == "N/A" && !cardKey.empty()) item.cardKey = cardKey;
+        if (item.brandVer == "DEFAULT" && !brandVer.empty()) item.brandVer = brandVer;
+        if (item.gameName == "DEFAULT" && !gameName.empty()) item.gameName = gameName;
+        if (item.appVer == "1.0" && !appVer.empty()) item.appVer = appVer;
+    }
 
     try
     {
-        std::thread([snap, formattedText, fnStr, statusCode]() {
-            PostToBackendWithSnapshot(formattedText, fnStr, statusCode, 5000,
-                                      snap.cardKey, snap.brandVer, snap.gameName, snap.appVer, snap.loginUrl);
+        std::thread([batch = std::move(batch)]() {
+            for (const auto &item : batch)
+            {
+                PostSnapshot(item, 5000);
+            }
+        }).detach();
+    }
+    catch (...)
+    {
+    }
+}
+
+void Reporter::Report(const char *functionName, uint32_t statusCode, const char *extraDetail)
+{
+    ReportSnapshot snapshot = BuildSnapshot(functionName, statusCode, extraDetail);
+
+    uint64_t fp = ComputeFingerprint(snapshot.cardKey.c_str(), snapshot.functionName.c_str(), statusCode);
+    if (!ShouldReport(fp, 60000))
+    {
+        return;
+    }
+
+    if (snapshot.apiBase.empty())
+    {
+        EnqueuePending(std::move(snapshot));
+        return;
+    }
+
+    try
+    {
+        std::thread([snapshot = std::move(snapshot)]() {
+            PostSnapshot(snapshot, 5000);
         }).detach();
     }
     catch (...)
@@ -627,16 +737,13 @@ void Reporter::ReportFormat(const char *functionName, uint32_t statusCode, const
 
 void Reporter::ReportSync(const char *functionName, uint32_t statusCode, const char *extraDetail, uint32_t timeoutMs)
 {
-    const char *fn = functionName ? functionName : "UnknownRoutine";
-    ReportSnapshot snap = CaptureReportSnapshot();
-    const char *statusDesc = GetStatusSemantic(statusCode);
-    const char *detail = (extraDetail && extraDetail[0] != '\0') ? extraDetail : "无详细错误描述";
-
-    std::string formattedText = BuildReportCard(snap.gameName.c_str(), snap.appVer.c_str(), snap.brandVer.c_str(),
-                                                snap.cardKey.c_str(), fn, statusCode, statusDesc, detail);
-
-    PostToBackendWithSnapshot(formattedText, fn, statusCode, timeoutMs,
-                              snap.cardKey, snap.brandVer, snap.gameName, snap.appVer, snap.loginUrl);
+    ReportSnapshot snapshot = BuildSnapshot(functionName, statusCode, extraDetail);
+    if (snapshot.apiBase.empty())
+    {
+        EnqueuePending(std::move(snapshot));
+        return;
+    }
+    PostSnapshot(snapshot, timeoutMs);
 }
 
 extern "C" void HandleException(const char *functionName, const char *errorMessage)
