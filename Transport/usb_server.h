@@ -27,6 +27,7 @@ typedef struct _MK_USB_SERVER
     PVOID pWorkerThread; // 专用系统线程对象引用（ObReferenceObjectByHandle），停机严格等待退出
     KEVENT WorkerExitEvent;
     KEVENT StopEvent;
+    KEVENT ReadyEvent;
     UCHAR PipeIn;
     UCHAR PipeOut;
     LONG ActiveConnections;

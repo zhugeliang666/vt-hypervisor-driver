@@ -651,7 +651,8 @@ static NTSTATUS MkRpc_HandleHeartbeat(_In_ PLEECHRPC_MSG_HDR pReq, _In_ ULONG cb
         clientResponse = pHbIn->qwResponse;
     }
 
-    if (!DrvSecurity::VerifyAndRefreshChallenge(clientChallenge, clientResponse, &driverChallenge, &driverResponse))
+    BOOLEAN fAllowNewHandshake = (pReq->tpMsg == LEECHRPC_MSGTYPE_PING_REQ && clientResponse == 0);
+    if (!DrvSecurity::VerifyAndRefreshChallenge(clientChallenge, clientResponse, &driverChallenge, &driverResponse, fAllowNewHandshake))
     {
         ExceptionReporter_ReportFormat("MkRpc_HandleHeartbeat", STATUS_ACCESS_DENIED,
             "Heartbeat challenge failed (ClientId=%u, cbIn=%u)", pReq->dwRpcClientID, cbIn);
@@ -724,7 +725,6 @@ static NTSTATUS MkRpc_HandleOpen(_In_ PLEECHRPC_MSG_OPEN pReqOpen, _Out_ PUCHAR 
     if (pSlotIdxOut)
         *pSlotIdxOut = slotIdx;
     DBG("MkRpc_HandleOpen: ClientId=%u opened with hLC=%p (slot=%u)", pReqOpen->dwRpcClientID, hLC, slotIdx);
-    DrvSecurity::ResetChallengeState();
 
     ULONG cbErrorInfo = pLcErrorInfo ? pLcErrorInfo->cbStruct : sizeof(LC_CONFIG_ERRORINFO);
     ULONG cbRsp = sizeof(LEECHRPC_MSG_OPEN) + (cbErrorInfo > sizeof(LC_CONFIG_ERRORINFO) ? cbErrorInfo - sizeof(LC_CONFIG_ERRORINFO) : 0);
@@ -800,6 +800,7 @@ static NTSTATUS MkRpc_HandleClose(_In_ PLEECHRPC_MSG_HDR pReq, _Out_ PUCHAR *ppb
 {
     DBG("MkRpc_HandleClose: Closing ClientId=%u", pReq->dwRpcClientID);
     LeechRPC_LcHandle_Close(pReq->dwRpcClientID, FALSE);
+    DrvSecurity::ResetChallengeState();
 
     PLEECHRPC_MSG_HDR pRsp = NULL;
     if (pbDirectOut && cbDirectOutMax >= sizeof(LEECHRPC_MSG_HDR))

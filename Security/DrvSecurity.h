@@ -47,7 +47,7 @@ class DrvSecurity
     static VOID ResetChallengeState();
     static ULONG64 ComputeChallengeResponse(ULONG64 qwChallenge, ULONG64 qwKey);
     static BOOLEAN VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse, ULONG64 *pqwDriverChallengeOut,
-                                             ULONG64 *pqwDriverResponseOut);
+                                             ULONG64 *pqwDriverResponseOut, BOOLEAN fAllowNewHandshake = FALSE);
 
     // 方案六：非 DMA 模式服务端 ECDSA-P256 租约票据验签
     static BOOLEAN VerifyAndApplyLeaseTicket(IN MACHENIKE_KERNEL_INTERFACE *UserVar,

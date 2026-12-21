@@ -400,6 +400,27 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
         }
     }
 
+    // 预挂接首轮异步接收槽后再通知 UsbServer_Init 就绪，确保 ACK 发回副机时 xHCI IN Ring 已有在飞 URB
+    if (g_UsbServer.fRunning && g_UsbServer.fHubMode)
+    {
+        ULONG startSlot = (cbPendingRead > 0) ? 1 : 0;
+        for (ULONG idx = startSlot; idx < USBHUB_RECV_SLOT_COUNT; idx++)
+        {
+            if (!fRecvSlotPosted[idx] && g_UsbServer.pRecvBufSlot[idx] && g_UsbServer.pRecvMdlSlot[idx])
+            {
+                if (NT_SUCCESS(UsbHub_BulkReadAsync(UserVar, idx, g_UsbServer.pRecvBufSlot[idx],
+                                                    g_UsbServer.pRecvMdlSlot[idx], USB_SERVER_SLOT_SIZE)))
+                {
+                    fRecvSlotPosted[idx] = TRUE;
+                }
+            }
+        }
+    }
+    if (UserVar->Func.KeSetEvent)
+    {
+        UserVar->Func.KeSetEvent(&g_UsbServer.ReadyEvent, IO_NO_INCREMENT, FALSE);
+    }
+
     while (g_UsbServer.fRunning)
     {
         // ADR-0198 S1: 2s 节流单目标身份自愈（零 IRP / 零遍历 / 零函数表写入）
@@ -1131,6 +1152,7 @@ worker_exit:
 
     if (UserVar && UserVar->Func.KeSetEvent)
     {
+        UserVar->Func.KeSetEvent(&g_UsbServer.ReadyEvent, IO_NO_INCREMENT, FALSE);
         UserVar->Func.KeSetEvent(&g_UsbServer.WorkerExitEvent, IO_NO_INCREMENT, FALSE);
     }
 }
@@ -1514,6 +1536,7 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
 
     UserVar->Func.KeInitializeEvent(&g_UsbServer.WorkerExitEvent, NotificationEvent, FALSE);
     UserVar->Func.KeInitializeEvent(&g_UsbServer.StopEvent, NotificationEvent, FALSE);
+    UserVar->Func.KeInitializeEvent(&g_UsbServer.ReadyEvent, NotificationEvent, FALSE);
     g_UsbServer.fRunning = TRUE;
 
     HANDLE hThread = NULL;
@@ -1546,6 +1569,29 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
     if (!NT_SUCCESS(refSt))
     {
         g_UsbServer.pWorkerThread = NULL;
+    }
+
+    // 等待工作线程完成 AbortPipe / ResetPipe / 初始 FIFO Drain 并投递首轮 BulkReadAsync（带 5s 超时保护）
+    if (UserVar->Func.KeWaitForSingleObject)
+    {
+        LARGE_INTEGER readyTimeout;
+        readyTimeout.QuadPart = -10LL * 1000LL * 5000LL; // 5000ms
+        NTSTATUS waitSt = UserVar->Func.KeWaitForSingleObject(&g_UsbServer.ReadyEvent, Executive, KernelMode, FALSE, &readyTimeout);
+        if (waitSt == STATUS_TIMEOUT)
+        {
+            DBG("UsbServer_Init: WARN: Timed out waiting 5000ms for worker thread readiness");
+        }
+        else if (!NT_SUCCESS(waitSt))
+        {
+            DBG("UsbServer_Init: WARN: Wait for ReadyEvent returned 0x%08X", waitSt);
+        }
+        if (!g_UsbServer.fRunning)
+        {
+            DBG("UsbServer_Init: Worker thread exited prematurely before becoming ready");
+            UsbServer_Stop(UserVar);
+            Transport_SetLastErrorDesc("[USB:Ready] Worker thread exited before pipe initialization completed");
+            return STATUS_DEVICE_NOT_READY;
+        }
     }
 
     DBG("UsbServer_Init: USB Server started successfully (PipeIn=0x%02X, PipeOut=0x%02X)", g_UsbServer.PipeIn, g_UsbServer.PipeOut);

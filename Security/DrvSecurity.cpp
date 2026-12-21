@@ -566,10 +566,12 @@ static __forceinline ULONG64 GetRandomChallengeSeed()
 }
 
 BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse,
-                                               ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut)
+                                               ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut,
+                                               BOOLEAN fAllowNewHandshake)
 {
 #if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(qwClientResponse);
+    UNREFERENCED_PARAMETER(fAllowNewHandshake);
     ULONG64 curKey = TransportManager::GetSessionCryptKey();
     ULONG64 newDriverChallenge = GetRandomChallengeSeed();
     InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)newDriverChallenge);
@@ -592,8 +594,9 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
         ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_INVALID_DEVICE_STATE,
             "SessionCryptKey is 0 during handshake challenge");
     }
-    // 首次握手阶段：仅当尚未完成首轮挑战协商
-    else if (InterlockedCompareExchange(&s_HandshakeInitialized, 0, 0) == 0)
+    // 首次握手阶段：尚未完成首轮挑战协商，或新连接首包 PING_REQ (qwClientResponse == 0) 重新发起握手
+    else if (InterlockedCompareExchange(&s_HandshakeInitialized, 0, 0) == 0 ||
+             (fAllowNewHandshake && qwClientResponse == 0))
     {
         ULONG64 initDriverChallenge = GetRandomChallengeSeed();
         InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)initDriverChallenge);

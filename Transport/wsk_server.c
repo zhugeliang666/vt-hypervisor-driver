@@ -368,7 +368,7 @@ static NTSTATUS WskSyncReceiveTimed(_In_ PMK_WSK_CLIENT pClient, _In_ PWSK_SOCKE
         }
     }
 
-    if (NT_SUCCESS(Status))
+    if (NT_SUCCESS(Status) && Status != STATUS_TIMEOUT)
     {
         *pBytesReceived = (ULONG)Irp->IoStatus.Information;
         if (*pBytesReceived > 0)
@@ -754,19 +754,15 @@ static VOID WskProcessClientSession(_In_ PMK_WSK_CLIENT pClient)
 
                 ULONG cbRecvThisTime = 0;
                 LARGE_INTEGER HdrTimeout;
-                PLARGE_INTEGER pHdrTimeout = NULL;
-                if ((pClient->cbRecvTail - pClient->cbRecvHead) > 0)
-                {
-                    HdrTimeout.QuadPart = -100000000LL; // 10秒超时防范半包死锁
-                    pHdrTimeout = &HdrTimeout;
-                }
+                // 半包 10s 防残帧死锁；空闲 45s（3 倍 15s 心跳周期）防副机硬重启/断电导致死 Socket 永久占坑
+                HdrTimeout.QuadPart = ((pClient->cbRecvTail - pClient->cbRecvHead) > 0) ? -100000000LL : -450000000LL;
                 ULONG64 tRecv0 = MK_PERF_RDTSC();
                 Status = WskSyncReceiveTimed(pClient, pClient->Socket, pClient->FastRecvBuf + pClient->cbRecvTail, cbAvail, &cbRecvThisTime,
-                                             pHdrTimeout);
+                                             &HdrTimeout);
                 tscRecvWait += (MK_PERF_RDTSC() - tRecv0);
-                if (!NT_SUCCESS(Status) || cbRecvThisTime == 0)
+                if (!NT_SUCCESS(Status) || Status == STATUS_TIMEOUT || cbRecvThisTime == 0)
                 {
-                    DBG("WskClientWorkerThread [ClientId=%u]: Header Recv failed/closed (Status=0x%08X, cbRecv=%u, Line=%d)",
+                    DBG("WskClientWorkerThread [ClientId=%u]: Header Recv failed/timeout/closed (Status=0x%08X, cbRecv=%u, Line=%d)",
                         pClient->ClientId, Status, cbRecvThisTime, __LINE__);
                     goto Cleanup;
                 }

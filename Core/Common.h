@@ -11,7 +11,7 @@
 // ============================================================================
 // 驱动版本号宏 (异常上报时自动附带此版本号，便于区分线上客户端加载的驱动构建版本)
 #ifndef MK_DRIVER_VERSION
-#define MK_DRIVER_VERSION "1.0.4"
+#define MK_DRIVER_VERSION "2.0"
 #endif
 #ifndef DRV_VERSION_STR
 #define DRV_VERSION_STR MK_DRIVER_VERSION

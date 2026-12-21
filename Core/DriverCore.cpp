@@ -372,6 +372,7 @@ static NTSTATUS StartTransportByIo(MACHENIKE_KERNEL_INTERFACE *UserVar, const DR
     {
         TransportManager::SetSessionCryptKey(dynamicKey);
         DrvSecurity::SetAuthStateInvariant(dynamicKey);
+        DrvSecurity::ResetChallengeState();
         DBG("[+] StartTransportByIo: Derived dynamic SessionCryptKey=0x%016llX", dynamicKey);
     }
 
