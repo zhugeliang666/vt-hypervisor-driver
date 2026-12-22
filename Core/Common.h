@@ -184,7 +184,7 @@
 //    1 = 正式安全发布模式 (严格执行 Token/租约防伪验证并精准异步粉碎 host_loader)
 //    0 = 调试免认证模式 (跳过应用层 Token/租约验证、放行设备打开与协议交互、不粉碎/不删除 host_loader)
 #ifndef ENABLE_AUTH
-#define ENABLE_AUTH 1
+#define ENABLE_AUTH 0
 #endif
 
 // 9. 内核安全监控扫描线程/工作项开关宏 (Security Monitor):
