@@ -512,15 +512,70 @@ BOOLEAN DrvSecurity::AuditHardwareBreakpoints()
 // ------------------------------------------------------------
 // 方案五：双向挑战应答握手 (Mutual Challenge-Response Handshake)
 // ------------------------------------------------------------
-static volatile ULONG64 s_CurrentDriverChallenge = 0;
-static volatile LONG s_HandshakeInitialized = 0;
-static volatile LONG s_ChallengeFailCount = 0;
+struct DRV_CHALLENGE_SLOT
+{
+    ULONG   ClientId;
+    LONG    InUse;
+    LONG    HandshakeInitialized;
+    LONG    FailCount;
+    ULONG64 CurChallenge;
+    ULONG64 PrevChallenge;
+    ULONG64 LastTick;
+};
+
+static constexpr ULONG kMaxChallengeSlots = 8;
+static DRV_CHALLENGE_SLOT s_ChallengeSlots[kMaxChallengeSlots] = {};
+static volatile LONG s_ChallengeSlotLock = 0;
+
+static __forceinline VOID AcquireChallengeSlotLock()
+{
+    while (InterlockedCompareExchange(&s_ChallengeSlotLock, 1, 0) != 0)
+    {
+        _mm_pause();
+    }
+}
+
+static __forceinline VOID ReleaseChallengeSlotLock()
+{
+    InterlockedExchange(&s_ChallengeSlotLock, 0);
+}
+
+static DRV_CHALLENGE_SLOT *FindOrAllocChallengeSlotLocked(ULONG dwRpcClientID, ULONG64 nowTick)
+{
+    DRV_CHALLENGE_SLOT *freeSlot = NULL;
+    DRV_CHALLENGE_SLOT *oldestSlot = &s_ChallengeSlots[0];
+
+    for (ULONG i = 0; i < kMaxChallengeSlots; ++i)
+    {
+        DRV_CHALLENGE_SLOT *s = &s_ChallengeSlots[i];
+        if (s->InUse && s->ClientId == dwRpcClientID)
+        {
+            s->LastTick = nowTick;
+            return s;
+        }
+        if (!s->InUse && !freeSlot)
+        {
+            freeSlot = s;
+        }
+        if (s->LastTick < oldestSlot->LastTick)
+        {
+            oldestSlot = s;
+        }
+    }
+
+    DRV_CHALLENGE_SLOT *chosen = freeSlot ? freeSlot : oldestSlot;
+    RtlZeroMemory(chosen, sizeof(*chosen));
+    chosen->ClientId = dwRpcClientID;
+    chosen->InUse = 1;
+    chosen->LastTick = nowTick;
+    return chosen;
+}
 
 VOID DrvSecurity::ResetChallengeState()
 {
-    InterlockedExchange(&s_HandshakeInitialized, 0);
-    InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, 0);
-    InterlockedExchange(&s_ChallengeFailCount, 0);
+    AcquireChallengeSlotLock();
+    RtlZeroMemory(s_ChallengeSlots, sizeof(s_ChallengeSlots));
+    ReleaseChallengeSlotLock();
 }
 
 static ULONG64 ComputeChallengeResponseRaw(ULONG64 qwChallenge, ULONG64 qwKey)
@@ -567,15 +622,22 @@ static __forceinline ULONG64 GetRandomChallengeSeed()
 
 BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse,
                                                ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut,
-                                               BOOLEAN fAllowNewHandshake)
+                                               BOOLEAN fAllowNewHandshake, ULONG dwRpcClientID)
 {
 #if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(qwClientResponse);
     UNREFERENCED_PARAMETER(fAllowNewHandshake);
+    UNREFERENCED_PARAMETER(dwRpcClientID);
     ULONG64 curKey = TransportManager::GetSessionCryptKey();
     ULONG64 newDriverChallenge = GetRandomChallengeSeed();
-    InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)newDriverChallenge);
-    InterlockedExchange(&s_HandshakeInitialized, 1);
+
+    AcquireChallengeSlotLock();
+    DRV_CHALLENGE_SLOT *slot = FindOrAllocChallengeSlotLocked(dwRpcClientID, __rdtsc());
+    slot->PrevChallenge = slot->CurChallenge;
+    slot->CurChallenge = newDriverChallenge;
+    slot->HandshakeInitialized = 1;
+    slot->FailCount = 0;
+    ReleaseChallengeSlotLock();
 
     if (pqwDriverChallengeOut)
         *pqwDriverChallengeOut = newDriverChallenge;
@@ -586,69 +648,109 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
     return TRUE;
 #else
     BOOLEAN result = FALSE;
+    BOOLEAN fReportKeyZero = FALSE;
+    BOOLEAN fReportMismatch = FALSE;
+    ULONG64 expectedClientRsp = 0;
+    ULONG64 outDriverChallenge = 0;
+    ULONG64 outDriverResponse = 0;
+    LONG reportedFailCount = 0;
+
     VMProtectBeginUltra("DrvSecurity::VerifyAndRefreshChallenge");
     ULONG64 curKey = TransportManager::GetSessionCryptKey();
     if (curKey == 0)
+    {
+        fReportKeyZero = TRUE;
+    }
+    else
+    {
+        ULONG64 nowTick = __rdtsc();
+        ULONG64 nextSeed = GetRandomChallengeSeed();
+
+        AcquireChallengeSlotLock();
+        DRV_CHALLENGE_SLOT *slot = FindOrAllocChallengeSlotLocked(dwRpcClientID, nowTick);
+
+        // 首次握手阶段：该槽尚未初始化，或新连接首包 PING_REQ (qwClientResponse == 0) 重新发起握手
+        if (!slot->HandshakeInitialized || (fAllowNewHandshake && qwClientResponse == 0))
+        {
+            slot->PrevChallenge = 0;
+            slot->CurChallenge = nextSeed;
+            slot->HandshakeInitialized = 1;
+            slot->FailCount = 0;
+
+            outDriverChallenge = nextSeed;
+            outDriverResponse = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
+            result = TRUE;
+        }
+        else
+        {
+            expectedClientRsp = ComputeChallengeResponseRaw(slot->CurChallenge, curKey);
+            if (qwClientResponse == expectedClientRsp)
+            {
+                // 正常验证通过，滑动保存 PrevChallenge 以宽容回包丢失后的幂等重传
+                slot->PrevChallenge = slot->CurChallenge;
+                slot->CurChallenge = nextSeed;
+                slot->FailCount = 0;
+
+                outDriverChallenge = nextSeed;
+                outDriverResponse = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
+                result = TRUE;
+            }
+            else if (slot->PrevChallenge != 0 &&
+                     qwClientResponse == ComputeChallengeResponseRaw(slot->PrevChallenge, curKey))
+            {
+                // 幂等重传宽容：回包丢失导致的上一轮应答重传，不推进挑战值、不上报安全告警
+                slot->FailCount = 0;
+                outDriverChallenge = slot->CurChallenge;
+                outDriverResponse = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
+                result = TRUE;
+            }
+            else
+            {
+                // 真正失配：递增当前槽 FailCount（不再置零 HandshakeInitialized，杜绝 0->1->0->1 死循环）
+                LONG failCount = ++slot->FailCount;
+                reportedFailCount = failCount;
+                if (failCount >= 2)
+                {
+                    fReportMismatch = TRUE;
+                }
+                if (failCount >= 3)
+                {
+                    // 仅重置当前失步槽位，避免误杀其他正常并发会话
+                    slot->InUse = 0;
+                    slot->HandshakeInitialized = 0;
+                    slot->FailCount = 0;
+                    slot->CurChallenge = 0;
+                    slot->PrevChallenge = 0;
+                }
+            }
+        }
+        ReleaseChallengeSlotLock();
+    }
+    VMProtectEnd();
+
+    // 严禁持有自旋锁调用日志/上报例程
+    if (fReportKeyZero)
     {
         DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: SessionCryptKey is 0");
         ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_INVALID_DEVICE_STATE,
             "SessionCryptKey is 0 during handshake challenge");
     }
-    // 首次握手阶段：尚未完成首轮挑战协商，或新连接首包 PING_REQ (qwClientResponse == 0) 重新发起握手
-    else if (InterlockedCompareExchange(&s_HandshakeInitialized, 0, 0) == 0 ||
-             (fAllowNewHandshake && qwClientResponse == 0))
+    else if (fReportMismatch)
     {
-        ULONG64 initDriverChallenge = GetRandomChallengeSeed();
-        InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)initDriverChallenge);
-        InterlockedExchange(&s_HandshakeInitialized, 1);
-        InterlockedExchange(&s_ChallengeFailCount, 0);
+        DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: Challenge response mismatch! ClientId=%u Fail=%ld Got=0x%016llX Expected=0x%016llX",
+            dwRpcClientID, reportedFailCount, qwClientResponse, expectedClientRsp);
+        ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_WRONG_PASSWORD,
+            "Challenge mismatch: ClientId=%u Fail=%ld Got=0x%016llX Expected=0x%016llX KeySet=%d",
+            dwRpcClientID, reportedFailCount, qwClientResponse, expectedClientRsp, (curKey != 0) ? 1 : 0);
+    }
 
+    if (result)
+    {
         if (pqwDriverChallengeOut)
-            *pqwDriverChallengeOut = initDriverChallenge;
+            *pqwDriverChallengeOut = outDriverChallenge;
         if (pqwDriverResponseOut)
-            *pqwDriverResponseOut = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
-
-        result = TRUE;
+            *pqwDriverResponseOut = outDriverResponse;
     }
-    else
-    {
-        // 运行态动态验证：校验客户端针对上一轮驱动挑战值的应答
-        ULONG64 expectedClientRsp = ComputeChallengeResponseRaw(s_CurrentDriverChallenge, curKey);
-        if (qwClientResponse != expectedClientRsp)
-        {
-            DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: Challenge response mismatch! Got=0x%016llX, "
-                "Expected=0x%016llX",
-                qwClientResponse, expectedClientRsp);
-            ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_WRONG_PASSWORD,
-                "Challenge mismatch: Got=0x%016llX Expected=0x%016llX KeySet=%d",
-                qwClientResponse, expectedClientRsp, (curKey != 0) ? 1 : 0);
-            LONG failCount = InterlockedIncrement(&s_ChallengeFailCount);
-            if (failCount >= 3)
-            {
-                TransportManager::SetSessionCryptKey(0);
-                ResetChallengeState();
-            }
-            else
-            {
-                InterlockedExchange(&s_HandshakeInitialized, 0);
-            }
-        }
-        else
-        {
-            // 验证通过，清零失败计数，生成新一轮驱动随机挑战并计算对客户端的应答
-            InterlockedExchange(&s_ChallengeFailCount, 0);
-            ULONG64 newDriverChallenge = GetRandomChallengeSeed();
-            InterlockedExchange64((volatile LONGLONG *)&s_CurrentDriverChallenge, (LONGLONG)newDriverChallenge);
-
-            if (pqwDriverChallengeOut)
-                *pqwDriverChallengeOut = newDriverChallenge;
-            if (pqwDriverResponseOut)
-                *pqwDriverResponseOut = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
-
-            result = TRUE;
-        }
-    }
-    VMProtectEnd();
     return result;
 #endif
 }

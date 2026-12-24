@@ -1,70 +1,51 @@
-# Agent memory for resident payload work
+# Agent memory for `VtResidentPayload`
 
-## TestDriver VMCALL dispatch parity
+> **布局说明（2026-12 对齐）**：本工程位于 VT 三合一布局的 `vt/VtResidentPayload/`。
+> 根目录直接包含 `bridge/` 与 `hooks/`（**不存在**旧文档中的 `src/` 或 `src/bridge/pmo/` 层级）；
+> 旧业务代码（含 `pmo_callout_state.inl`、`game.cpp`）已归档至 `vt/business_backup/`。
+> 历史产物 `payloadRuntime.sys`、`vtcall.exe`、`TestDriver`、`mapDriver` 及本机不存在的
+> `C:\Users\Administrator\Desktop\newdriver\...` 归档路径均已失效。
 
-When migrating or debugging TestDriver hooks in resident payload, do not treat
-hook-site VMCALL dispatch as a trampoline-pool reverse lookup.
+## VMCALL dispatch parity
 
-TestDriver's exact split is:
+When migrating or debugging hooks in `VtResidentPayload`, do not treat hook-site VMCALL dispatch as a trampoline-pool reverse lookup. The split is:
 
-1. Hook-site VMCALL dispatch (`..\VtHypervisor\gamecommon\game.cpp::vmcall_hook_dispatch`)
-   walks `g_vt_hook_table`, matches `VMCS_GUEST_RIP == slot.data.address`, calls
-   the registered handler when the process filter allows it, and if the handler
-   did not change RIP, writes `VMCS_GUEST_RIP = slot.trampoline_va`.
-2. Trampoline-pool scanning is only the later `#BP` stage: after the trampoline
-   runs copied bytes and hits `0xCC`, the #BP handler matches `slot.bp_rip` and
-   rewrites RIP to `slot.target_resume`.
-3. Resident payload hook-site dispatch must therefore prefer direct
-   `vt_hook_table` slot lookup (`data.address`, `trampoline_va`, `bp_rip`,
-   `target_resume`) over `tramp_pool` reverse scan.  A pool scan miss after a
-   hook-site VMCALL is not harmless; returning 0 can let generic VMCALL skip
-   logic advance RIP into fake-page tail bytes and look like a random jump.
-4. Do not attribute `dxgi!GetBuffer` crashes to a remembered GS-cookie/prologue
-   pattern without current disassembly.  First verify whether dispatch had a
-   valid slot-backed `trampoline_va` and whether it returned 0 after the
-   hook-site VMCALL fired.
+1. Hook-site VMCALL dispatch walks `g_vt_hook_table`, matches `VMCS_GUEST_RIP == slot.data.address`, calls the registered handler when the process filter allows it, and if the handler did not change RIP, writes `VMCS_GUEST_RIP = slot.trampoline_va`.
+   （旧 `gamecommon/game.cpp` 已归档至 `vt/business_backup/`。）
+2. Trampoline-pool scanning is only the later `#BP` stage: after the trampoline runs copied bytes and hits `0xCC`, the `#BP` handler matches `slot.bp_rip` and rewrites RIP to `slot.target_resume`.
+3. Prefer direct `vt_hook_table` slot lookup (`data.address`, `trampoline_va`, `bp_rip`, `target_resume`) over `tramp_pool` reverse scan.
+4. Do not attribute `dxgi!GetBuffer` crashes to a remembered GS-cookie/prologue pattern without current disassembly. First verify whether dispatch had a valid slot-backed `trampoline_va`.
+5. `vh_install_host_deferred` 当前位于 `VtResidentPayload/hooks/vtcall-hook.{h,cpp}`（及 `bridge/ept/trampoline/pte_helpers.inl:1793`）。
 
 ## Payload host-stack slots
 
-Do not confuse payload host-stack slots with trampoline slots or a generic
-"slot stack" concept.
+1. `g_host_stack_base/size/slot_size/slot_count` describe the payload-owned host stack slab used for VMX-root host stacks.
+2. The first `g_cached_hv_diag.vcpu_count` host-stack slots are permanent `VMCS_HOST_RSP` stacks installed by `VtBootstrapDriver` during handoff.
+3. Temporary PMO `CallUser` continuations must allocate only from slots after those permanent per-vCPU slots. （旧 `PayloadPmoAllocStackSlot` 仅存在于 `vt/business_backup/pmo/`。）
 
-1. `g_host_stack_base/size/slot_size/slot_count` describe the payload-owned host
-   stack slab used for VMX-root host stacks.
-2. The first `g_cached_hv_diag.vcpu_count` host-stack slots are permanent
-   `VMCS_HOST_RSP` stacks installed by mapDriver during handoff.
-3. Temporary PMO `CallUser` continuations must allocate only from slots after
-   those permanent per-vCPU slots; see `src\bridge\pmo\pmo_callout_state.inl`.
-4. TestDriver's `vtcallstack` pool is a separate inline `ghv` buffer and should
-   not be conflated with payload host-stack slab or trampoline pool slots.
+## Resident status & trace cleanup
 
-### MM ext hook symbol dependency
+当前活跃源码仍保留的核心符号与机制：
 
-Resident payload MM ext hooks (type 29/27/28) consume kernel symbol VAs from TestDriver's HV diag handoff. A loaded payload with `img_size=0x5B000`, `mm4_inst mask=0xF`, `fmask=0x70`, and `last_target=0` means the ext handlers are compiled in but TestDriver handed off zero addresses (`mm_is_address_valid_ex_va`, `nt_query_virtual_memory_va`, `mm_get_physical_address_va`). Fix/verify `TestDriver\vt\hv.cpp` ext symbol macros and `[YVT-DIAG] ext mm symbols` before changing trampoline or handler logic.
+- `hypercall_get_payload_status`（code `91`）
+- `PayloadBridgePostDispatchTraceScrub`
+- `g_host_stack_base`、`g_cached_hv_diag`
+- `payload_boot_context.trace_unload_*` 与 `payload_boot_context.trace_hash_*`
 
-### Final low-footprint resident mode
+当前活跃源码中**已移除**的旧符号/宏（勿再作为现行契约引用）：
 
-In final mode the resident payload control device is compiled out (`PAYLOAD_RESIDENT_CTL_ENABLED=0`). Payload status must still remain reachable through the resident VMX hypercall path (`hypercall_get_payload_status`, code 91), and vtcall has `payload` / `waitunld` commands for this. Do not re-enable resident ctl just to inspect final builds; use vtcall unless debugging an earlier lifecycle phase.
+- `PAYLOAD_RESIDENT_CTL_ENABLED`
+- `YVT_ENABLE_EXT_MM_SYMBOLS`
+- `g_KernelHashBucketList`
+- `PayloadPmoAllocStackSlot`（仅 `vt/business_backup/pmo/`）
+- `pterw`
 
-Unload trace cleanup is not performed by payload ctl. mapDriver resolves `MmUnloadedDrivers`/`MmLastUnloadedDriver` before returning failure and passes those addresses plus the driver BaseDllName in `payload_boot_context.trace_unload_*`; payload retries a delayed scrub from `PayloadBridgePostDispatchTraceScrub` until `trace_unload_clean_count` moves or max attempts is reached.
+WdFilter is not cleaned or verified from VT by default; removal mutates lists/arrays and may call `MpFreeDriverInfoEx`, which is not safe from VMX-root.
 
-CI hash trace cleanup is also delayed in final mode. mapDriver still does an in-DriverEntry best-effort `g_KernelHashBucketList` cleanup with logs available when `MAPDRIVER_LOG_ENABLED=1`, but final `/onekeyfail:1` can leave/refresh CI hash state after `DriverEntry` returns failure. mapDriver therefore also resolves CI's `g_KernelHashBucketList`/HashCacheLock and passes them in `payload_boot_context.trace_hash_*`; payload unlinks and sanitizes a matching hash bucket entry from the VM-exit post-dispatch path. Inspect with `vtcall.exe payload` / `vtcall.exe waithash`.
+## `PTE_SEAL` 状态核查提示
 
-WdFilter is not cleaned or verified from VT by default. The safe path is still mapDriver's in-DriverEntry cleanup, because WdFilter removal mutates a list, array, count, and may call `MpFreeDriverInfoEx`, which is not safe to execute from VMX-root. A previous delayed read-only WdFilter verifier was removed after causing instability; do not reintroduce it unless explicitly requested for a named bisect.
-
-### ABI85 stable baseline memory
-
-The confirmed stable resident line is ABI85, but the stable reference is the
-exact 2026-06-11 21:14 binary set rather than an unverified rebuild:
-
-```text
-mapDriver.sys      len=448512 sha256=135563269B08370F6749F71A17F48884BA23B7F6642F42C70225740321564F46
-payloadRuntime.sys len=180224 sha256=1EA58799207FC13260AFD04095C6B860FD25028976CC236213C44B9E3688AD2D
-vtcall.exe         len=46080  sha256=B9CEF0B6DD117E2022D1FD1C73B6D1B10F5C2D4CD46EA5D16C1DAEA77C72ADD6
-```
-
-Do not reintroduce the manual `PTE_SEAL`/`pterw` handler or RW automation into
-the stable payload path; a build with that handler became unstable and was
-reverted.  Any new RW/PTE work must be isolated behind a named bisect/test
-build.  After the user confirms stability, promote the matching commits to the
-remote `stable` branch and record the exact binary hashes.
+> **注意（源码与历史基线规则存在差异，待维护者核查）**：历史 ABI85 规则曾要求不在稳定线保留 `PTE_SEAL`/`pterw`，但**当前活跃源码中仍包含相关实现**：
+> - `VtResidentPayload/payload.cpp:5260-5299`：`PAYLOAD_DBG_PTE_SEAL` 与 `PayloadDbgExecutePteSeal`
+> - `VtHypervisor/amd/svm-exit.cpp:3419`：`amd_dbg_pte_seal = 0x2005`
+>
+> 请维护者在后续发布或基线验收时确认这些路径的保留/门禁策略。

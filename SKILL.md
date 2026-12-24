@@ -29,9 +29,11 @@ description: Windows Intel VT-x/AMD-V 虚拟化驱动与双机加载全栈工程
 | **`VtHypervisor`** | [`vt/VtHypervisor/VtHypervisor.vcxproj`](vt/VtHypervisor/VtHypervisor.vcxproj) | 驱动 (`bin\vt\VtHypervisor.sys`) | VT-x / AMD-SVM 核心监控程序（EPT/NPT 双视图、VMCALL 分发、纯净解耦） |
 | **`VtResidentPayload`** | [`vt/VtResidentPayload/VtResidentPayload.vcxproj`](vt/VtResidentPayload/VtResidentPayload.vcxproj) | 驱动 (`bin\vt\VtResidentPayload.sys`) | 常驻内存载荷（含 AMD-SVM 固定 `VMRUN/VMEXIT` 闭环与 ABI 87 卸载入口） |
 | **`VtBootstrapDriver`** | [`vt/VtBootstrapDriver/VtBootstrapDriver.vcxproj`](vt/VtBootstrapDriver/VtBootstrapDriver.vcxproj) | 驱动 (`bin\vt\VtBootstrapDriver.sys`) | 三合一引导驱动，内嵌打包并映射展开 `VtHypervisor`/`VtResidentPayload`/主驱动 |
-| **`loader`** | [`loader/loader.vcxproj`](loader/loader.vcxproj) | R3 应用 (`loader.exe`) | 本地加载器（`CreateFile` 内存锚点激活与测试控制） |
+| **`loader`** | [`loader/loader.vcxproj`](loader/loader.vcxproj) | R3 应用 (`bin\loader.exe`) | 本地三合一加载与诊断器（`i225v` / `Machenike` / `VT`、SCM、输入/置顶与异常上报测试） |
 | **`DebugShellcode`** | [`DebugShellcode/DebugShellcode.vcxproj`](DebugShellcode/DebugShellcode.vcxproj) | R3 载荷 | 注入态 R3 Shellcode，经 `generate_embed.py` 生成 `Stealth/DebugShellcodeImage.h` |
-| **`LeechLoader`** | [`host_loader/LeechLoader/LeechLoader.vcxproj`](host_loader/LeechLoader/LeechLoader.vcxproj) | R3 应用 (`LeechLoader.exe`) | 宿主双模加载器（标准 MSVC `v143`，已去除 LLVM 混淆） |
+| **`LeechLoader`** | [`host_loader/LeechLoader/LeechLoader.vcxproj`](host_loader/LeechLoader/LeechLoader.vcxproj) | R3 应用 (`LeechLoader.exe`) | 宿主双模加载器（标准 MSVC `v143`；PostBuild 复制至 `games\machenike-suite\naraka_ui\backend\asset\NarakaBladepoint.exe` [Debug] 及 `host_loader\host_loader_ui\backend\dll\host_loader.dll` [Release]） |
+
+> 补充目录与根文件：仓库另含 `Naraka/`、`games/`、`host_loader/host_loader_ui/`（Wails + React 桌面 UI，非 `.sln` 工程），以及根资源/源码 `i225v.rc`、`inverted_table.c`、`ioctl_pte_handler.c`、`pte_hijack.c`、`kernel_payload.c`。
 
 ### 2. 11 个子 Skill 路由表
 | 分类 | Skill 路径 | 主题与用途 |
@@ -55,15 +57,16 @@ msbuild E:\Project\kernel\vt-hypervisor-driver\vt-hypervisor-driver.vcxproj /p:C
 # 单独编译 DebugShellcode 并嵌入头文件（由 vcxproj Target UpdateEmbeddedDebugShellcode 触发）
 msbuild E:\Project\kernel\vt-hypervisor-driver\vt-hypervisor-driver.vcxproj /p:Configuration=Release /p:Platform=x64 /p:EnableDebugShellcodeImage=1
 ```
-- **核心开关 ([`Core/Common.h`](Core/Common.h))**：`BUILD_MODE`（`BUILD_MODE_LEECH=1` / `BUILD_MODE_VT=2`）、`ENABLE_AUTH`、`ENABLE_SECURITY_MONITOR`、`ENABLE_TRANSPORT_MODES`、`ENABLE_VMP_PROTECTION`。
+- **核心开关 ([`Core/Common.h`](Core/Common.h))**：`BUILD_MODE`（`BUILD_MODE_LEECH=1` / `BUILD_MODE_VT=2`）、`ENABLE_AUTH`、`ENABLE_SECURITY_MONITOR`、`ENABLE_TRANSPORT_MODES`、`ENABLE_VMP_PROTECTION`、`MK_ENABLE_MANUAL_MAP`、`ENABLE_VT_FRAMEWORK`。
+  - 在 `BUILD_MODE_VT` 分支下（`Core/Common.h:68-89`）会强制覆写：`ENABLE_AUTH=0`、`ENABLE_SECURITY_MONITOR=0`、`MK_ENABLE_SECURITY_MONITOR=0`、`ENABLE_TRANSPORT_MODES=0`、`MK_ENABLE_MANUAL_MAP=1`、`ENABLE_VT_FRAMEWORK=1`、`MK_ENABLE_VT_FRAMEWORK=1`。
 - **后置编码钩子**：修改 `.c/.cpp/.h/.hpp` 源码后，必须在 `E:\Project\kernel\vt-hypervisor-driver` 执行 `python convert_bom.py`。
 
 ### 2. VT 打包与布局校验工具
 - `python vt\pack_embedded_vt.py`：将 `VtHypervisor`、`VtResidentPayload` 等编译产物 XPRESS 压缩打包内嵌至 `VtBootstrapDriver`（`ADR-0051`）。
 - `python vt\verify_vt_layout.py`：修改任何 VT 模块或诊断结构体后**强制运行**，校验 `resident_hv_diag_record` (`0x640` 字节) 等 ABI 强断言（`ADR-0061`）。
 
-### 3. `CSignTool.exe` 签名命令
-`vt-hypervisor-driver.vcxproj` 与 `VtBootstrapDriver.vcxproj` 在 `AfterTargets="Build"` 自动执行测试签名；手动补签命令：
+### 3. `CSignTool.exe` 签名与产物说明
+`vt-hypervisor-driver.vcxproj` 与 `VtBootstrapDriver.vcxproj` 在 `AfterTargets="Build"` 中**直接调用** `E:\Program_Tools\signTool\bin\CSignTool.exe`（与全局 `E:\Project\Directory.Build.targets` 自动签名入口并存；`VtBootstrapDriver.vcxproj` PostBuild 临时拷贝的 `bin\mapDriver.sys` 会在 Release `RemoveLegacyBootstrapAliases` 目标中被删除，仅保留 `bin\VtBootstrapDriver.sys`）。手动补签命令：
 ```powershell
 E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\vt-hypervisor-driver\bin\vt-hypervisor-driver.sys" /ac
 E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\vt-hypervisor-driver\bin\vt\VtBootstrapDriver.sys" /ac
@@ -77,20 +80,20 @@ E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\v
    - 全模块采用纯静态类（0 虚函数、0 vtable、0 单行透传垫片），动态 API 解析严格使用 `Utils::HashStringA`（因子 `0x1003f` 忽略大小写），Release 下 Import/IAT 目录尺寸须为 0。
 2. **跨环启动与内存锚点契约（`ADR-0029` / `ADR-0044` / `ADR-0045` / `ADR-0196`）**：
    - 废除 HexPayload 路径，采用用户态 `.data` 节 16B 对齐 `DRV_USER_PAYLOAD_ANCHOR` + 动态 `Tag0/Tag1` + RC4 密文在 `DispatchCreate` 阶段由内核直读并物理清零。
-   - `DRV_BOOT_CONFIG` 严格保持 120 字节对齐，扩展字段置于 `DRV_BOOT_CONFIG_EX` 尾部并受 `DRV_BOOT_FLAG_EXTENDED_CONFIG` 门控。
+   - `DRV_BOOT_CONFIG` 严格保持 **36 字节**（`Core/Common.h:269-280`，`#pragma pack(push, 1)`，无 `static_assert`；120 字节对齐约束属于 `ShellcodeParams`），扩展字段置于 `DRV_BOOT_CONFIG_EX` 尾部并受 `DRV_BOOT_FLAG_EXTENDED_CONFIG` 门控。
 3. **KDF 动态会话密钥与租约（`ADR-0031` / `ADR-0194` / `ADR-0197`）**：
    - WSK/UDP 传输层由 `SessionToken` 经 `SipHash-2-4` 派生 `SessionCryptKey`；ETH/USB 依据 `ADR-0197` 显式豁免载荷流加密。
 4. **Per-CPU PTE 物理读写引擎（`ADR-0199`）**：
    - 4096 槽 Per-CPU 零锁窗口 + CPUID `MAXPHYADDR` + $O(\log N)$ RAM 二分白名单校验，禁止热路径 SEH。
 5. **VT / SVM 与 R3 SpoofCall ABI（`ADR-0055` / `ADR-0061` / `ADR-0175`~`0181`）**：
-   - `HOOK_CPU_CONTEXT` 本体 `0x180` 字节，Deep 入口统一复制 `0x31` 个 QWORD；VMCALL Hook 仅在 Ring -1 入队固定宽度事件由 `PASSIVE_LEVEL` 工作项回调。
+   - `HOOK_CPU_CONTEXT` 位于 `DebugShellcode/DebugShellcode.h:47-66`（无显式 `sizeof` 断言，按 `offsetof(HOOK_CPU_CONTEXT, Rax) == 0x178` 计算为 `0x180` 字节），Deep 入口统一复制 `0x31` 个 QWORD；VMCALL Hook 仅在 Ring -1 入队固定宽度事件由 `PASSIVE_LEVEL` 工作项回调。
 
 ---
 
 ## 五、 高频红线与 ADR 索引
 
 > [!CAUTION]
-> 完整 254+ 篇 ADR 索引与负向知识见 [`docs/decisions/README.md`](docs/decisions/README.md)，以下为最高频蓝屏/检测红线：
+> 完整 **203 篇** ADR 索引（全覆盖，0 断链）与负向知识见 [`docs/decisions/README.md`](docs/decisions/README.md)，以下为最高频蓝屏/检测红线：
 
 1. **Zero IAT 与纯游离 MDL 内存** → `ADR-0001` / `ADR-0006` / `ADR-0034`
    - 严禁调用 `ExAllocatePoolWithTag` 大池或写 `_MMPFN`（PatchGuard `0x109`）；统一使用 `MmAllocatePagesForMdl` 或复用宿主页（`ADR-0041`/`0042`）。

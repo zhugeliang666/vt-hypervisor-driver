@@ -531,3 +531,77 @@ esult_of 缺失导致的级联语法错误，同时保持 C++14 测试和既有�
 | [**ADR-0199**](0199-per-cpu-pte-engine-and-rw-hardening.md) | Per-CPU 零锁 PTE 窗口、物理 RAM 白名单校验与驱动读写链路加固 | 内存读写引擎 / CR3 缓存 / RPC 分发 / VT Hypercall | 已采纳，编译与 IAT 核查通过 | 4096 槽 Per-CPU 独立零锁窗口 + 64B 对齐 + 16 页批升降 `DISPATCH_LEVEL` + 高位散列；CPUID `MAXPHYADDR` + $O(\log N)$ RAM 二分白名单移出热路径 SEH；修 Scatter $O(N^2)$/`WriteScatter` 脏 `f`/`cActiveRequests` UAF/池泄漏/Bytecode 溢出/VT 参数反转与 vCPU 死循环 |
 
 - ADR-0198：USB 设备身份伪造通道确立。ACE-CORE302706.sys 反汇编实证 `InstancePath` 恒为 `_DEVICE_NODE + 0x28`（所有支持 build 收敛到 `lea 0x28(%rdi)`），VID/PID 解析锚点常量为 `VID_`(0x140055B60)/`&PID`(0x140055B70)/`PID_`(0x140055B80)/`&MI`(0x140055B90)/`\`(0x140055200)，大小写敏感；设备对象到 devnode 路径为 `*(DevObj+0x138) → +0x28`。据此采用"InstancePath 缓存等长原地覆写（主）+ 运行期 PDO 过滤设备 URB 描述符等长改写（辅）"双通道，禁止 PnP 类过滤器与 `MajorFunction[0x1B]` 争抢。
+
+---
+
+## 补齐索引（历史未挂链 ADR 全量清单）
+
+> 以下 **52 篇**磁盘 ADR 文件在先前索引中遗漏链接（含 33 篇无前缀 `NNNN-*.md` 与 19 篇 `ADR-NNNN-*.md`），现按文件名提取原文首个 `# ` 标题补齐挂链，确保磁盘全部 **203 篇** ADR 100% 覆盖且 **0 断链**。
+
+### 历史编号格式混用与同号冲突备注
+
+- **命名格式混用**：磁盘同时存在 `NNNN-<slug>.md`（180 篇）与 `ADR-NNNN-<slug>.md`（23 篇：`ADR-0164`~`ADR-0188`）。按历史不可篡改规范，均保留原文件名。
+- **同号冲突清单**：
+  - `0051`：`0051-driver-plaintext-and-pe-metadata-stripping.md` 与 `0051-vt-hypervisor-framework-integration.md`
+  - `0065`：`0065-bootstrap-ucxxrt-wdf-unload-wrapper-preservation-bsod-0xd4.md` 与 `0065-persistent-module-list-anchor-and-worker-av.md`
+  - `ADR-0171`：`ADR-0171-auto-prepare-spoofcall.md` 与 `ADR-0171-ucx-roothub-pdo-direct-urb-and-handleless-winusb.md`
+  - `0172` / `ADR-0172`：`0172-dxgk-hash-resolution-and-session-crypt-key-sync.md` 与 `ADR-0172-shellcode-static-arena-and-reentry-gate.md`
+  - `0181` / `ADR-0181`：`0181-amd-npt-multi-page-exec-view-and-x2-sync.md` 与 `ADR-0181-x2-deep-unwind-failsafe.md`
+  - `0182` / `ADR-0182`：`0182-usb-cross-driver-dedup-and-report-category-enrichment.md` 与 `ADR-0182-x2-shared-log-page.md`
+  - `0185` / `ADR-0185`：`0185-transport-layer-eth-usb-wsk-performance-overhaul.md` 与 `ADR-0185-eth-usb-reassembly-desync-recovery.md`
+  - `0186` / `ADR-0186`：`0186-ollvm-string-obfus-phi-empty-category-fix.md` 与 `ADR-0186-driver-auth-failure-reporting.md`
+
+| 文件名 / 链接 | 文档标题 |
+| :--- | :--- |
+| [0008-headless-physical-canary-and-kuser-shared-data-removal.md](0008-headless-physical-canary-and-kuser-shared-data-removal.md) | ADR-0008: 纯游离物理页(MDL)防重复加载暗桩与废除KUSER_SHARED_DATA写入架构决策 |
+| [0096-migrate-check-abi-terminal-gate.md](0096-migrate-check-abi-terminal-gate.md) | ADR-0096: MigrateCheck ABI 不匹配终止重试 |
+| [0097-amd-resident-diag-version-source-of-truth.md](0097-amd-resident-diag-version-source-of-truth.md) | ADR-0097: AMD Resident 诊断版本使用 ABI 宏 |
+| [0099-usb-mode-skip-wfp-callout-replacement.md](0099-usb-mode-skip-wfp-callout-replacement.md) | ADR-0099: USB 传输模式下免除 WFP Callout 替换与误报规避规范 |
+| [0100-host-loader-cleanup-ping-gated-5s-delay.md](0100-host-loader-cleanup-ping-gated-5s-delay.md) | ADR-0100: 宿主加载器(HostLoader)仅在 Ping 成功后延迟 5 秒粉碎规范 |
+| [0110-amd-resident-migration-release-gate.md](0110-amd-resident-migration-release-gate.md) | ADR-0110: AMD ResidentPayload 迁移与旧 Hypervisor 映像释放门禁 |
+| [0117-shellcode-dual-view-interface.md](0117-shellcode-dual-view-interface.md) | ADR-0117: R3 Hook 与 shellcode 的 EPT 双视图接口 |
+| [0120-project-specific-xuservar-init.md](0120-project-specific-xuservar-init.md) | ADR-0120: 项目专用 XUserVarInit 初始化镜像 |
+| [0121-debug-shellcode-project-config-replica.md](0121-debug-shellcode-project-config-replica.md) | ADR-0121: DebugShellcode 项目配置对齐 DeltaForceDecrypt |
+| [0122-shellcode-executable-target-name.md](0122-shellcode-executable-target-name.md) | ADR-0122: Shellcode EXE 产物命名 |
+| [0123-shellcode-notepad-messagebox-init.md](0123-shellcode-notepad-messagebox-init.md) | ADR-0123: DebugShellcode Notepad 消息框初始化与动态解析 |
+| [0124-generic-runtime-shellcode-types.md](0124-generic-runtime-shellcode-types.md) | ADR-0124: DebugShellcode 运行时结构通用命名与 XOR 依赖清理 |
+| [0125-shellcode-unified-dispatch.md](0125-shellcode-unified-dispatch.md) | ADR-0125: Shellcode 统一 dispatch 入口 |
+| [0126-embedded-shellcode-notepad-hook.md](0126-embedded-shellcode-notepad-hook.md) | ADR-0126: Notepad 调试用 Shellcode.exe 内嵌与直接 Hook |
+| [0127-shellcode-internal-message-init.md](0127-shellcode-internal-message-init.md) | ADR-0127: Shellcode 内部完成调试消息初始化 |
+| [0128-notepad-hook-continuation-and-runtime-hardening.md](0128-notepad-hook-continuation-and-runtime-hardening.md) | ADR-0128: Notepad 影子入口透明继续执行与运行时初始化加固 |
+| [0129-notepad-wndproc-hook-target.md](0129-notepad-wndproc-hook-target.md) | ADR-0129: Notepad 调试 Hook 目标切换为窗口过程 |
+| [0130-release-vtresident-utf8-build-fix.md](0130-release-vtresident-utf8-build-fix.md) | ADR-0130: Release VtResidentPayload UTF-8 编译选项修复 |
+| [0131-notepad-shellcode-hook-diagnostics.md](0131-notepad-shellcode-hook-diagnostics.md) | ADR-0131: Notepad Shellcode Hook 关键阶段诊断日志 |
+| [0132-notepad-hook-dual-view-switch.md](0132-notepad-hook-dual-view-switch.md) | ADR-0132: Notepad Hook 点双视图独立开关 |
+| [0134-notepad-hook-copy-on-write-isolation.md](0134-notepad-hook-copy-on-write-isolation.md) | ADR-0134: Notepad Hook 进程私有 COW 写入隔离 |
+| [0135-notepad-hook-stolen-byte-trampoline.md](0135-notepad-hook-stolen-byte-trampoline.md) | ADR-0135: Notepad Hook 被覆盖指令回放跳板 |
+| [0136-machenike-automatic-shellcode-embedding.md](0136-machenike-automatic-shellcode-embedding.md) | ADR-0136: Machenike 编译前自动更新内嵌 DebugShellcode 镜像 |
+| [0137-shellcode-text-only-copy-base.md](0137-shellcode-text-only-copy-base.md) | ADR-0137: Shellcode 仅复制 `.text` 并以 TextBase 作为首地址 |
+| [0144-notepad-private-process-view-writeback.md](0144-notepad-private-process-view-writeback.md) | ADR-0144: Notepad 私有进程视图写入与回读校验 |
+| [0145-plan1-local-gadget-fallback-and-hook-readback.md](0145-plan1-local-gadget-fallback-and-hook-readback.md) | ADR-0145: 方案1本地 Gadget 兜底与 Hook 私有视图回读门禁 |
+| [0146-stolen-byte-relative-instruction-fail-closed.md](0146-stolen-byte-relative-instruction-fail-closed.md) | ADR-0146: Stolen Bytes 拒绝 RIP 相对与相对分支指令 |
+| [0147-messagebox-reentrancy-gate.md](0147-messagebox-reentrancy-gate.md) | ADR-0147: MessageBoxW 调用的并发重入门禁 |
+| [0157-exception-reporter-drain-and-wsk-completion-uaf-bsod-0xd1.md](0157-exception-reporter-drain-and-wsk-completion-uaf-bsod-0xd1.md) | ADR-0157: 异常上报组件卸载排空屏障与彻底根除 WSK 完成例程 UAF 引发的 BugCheck 0xD1 |
+| [0158-plan2-x1-stack-shadow-space-restore.md](0158-plan2-x1-stack-shadow-space-restore.md) | ADR-0158: 方案2 X1 私有栈恢复与公共影子空间补偿 |
+| [0159-shellcode-mode-and-unified-deep-unwind-switch.md](0159-shellcode-mode-and-unified-deep-unwind-switch.md) | ADR-0159: Shellcode 调用模式与统一深层展开开关 |
+| [0172-dxgk-hash-resolution-and-session-crypt-key-sync.md](0172-dxgk-hash-resolution-and-session-crypt-key-sync.md) | ADR-0172: dxgkrnl 导出表数值哈希解算与会话密钥失步根因规约 |
+| [0181-amd-npt-multi-page-exec-view-and-x2-sync.md](0181-amd-npt-multi-page-exec-view-and-x2-sync.md) | ADR-0181：AMD NPT 多页执行视图与 X2 补丁一致性修复 |
+| [ADR-0164-spoofcall-extended-abi-frame.md](ADR-0164-spoofcall-extended-abi-frame.md) | ADR-0164: SpoofCall 扩展参数帧与浮点 ABI |
+| [ADR-0165-spoofcall-cxx20-result-type.md](ADR-0165-spoofcall-cxx20-result-type.md) | ADR-0165: SpoofCall 返回类型推导兼容 C++20 |
+| [ADR-0166-spoofcall-convenience-macro.md](ADR-0166-spoofcall-convenience-macro.md) | ADR-0166: SpoofCall 便捷调用宏 |
+| [ADR-0167-message-text-stack-lifetime.md](ADR-0167-message-text-stack-lifetime.md) | ADR-0167: MessageBox 文本与类型改为调用栈局部状态 |
+| [ADR-0168-context-in-runtime-data.md](ADR-0168-context-in-runtime-data.md) | ADR-0168: 将 SpoofCall 上下文绑定到 UserVar 运行时数据 |
+| [ADR-0169-bound-spoof-function-scope.md](ADR-0169-bound-spoof-function-scope.md) | ADR-0169: 绑定作用域的通用 SpoofCall 函数对象 |
+| [ADR-0170-explicit-uservar-spoof-call-macro.md](ADR-0170-explicit-uservar-spoof-call-macro.md) | ADR-0170: 恢复显式 UserVar 的 SpoofCall 调用宏 |
+| [ADR-0171-auto-prepare-spoofcall.md](ADR-0171-auto-prepare-spoofcall.md) | ADR-0171: SpoofCall 自动准备运行时上下文 |
+| [ADR-0171-ucx-roothub-pdo-direct-urb-and-handleless-winusb.md](ADR-0171-ucx-roothub-pdo-direct-urb-and-handleless-winusb.md) | ADR-0171: USB 传输层零 IOCTL 内存管道扫描与 WinUsb 句柄电源状态机修正 |
+| [ADR-0172-shellcode-static-arena-and-reentry-gate.md](ADR-0172-shellcode-static-arena-and-reentry-gate.md) | ADR-0172: Shellcode 单页静态 Arena、深层保存区隔离与按槽位函数表加密 |
+| [ADR-0173-shellcode-native-current-stack-alignment-fix.md](ADR-0173-shellcode-native-current-stack-alignment-fix.md) | ADR-0173: Shellcode Native 当前栈路径 ABI 对齐修复 |
+| [ADR-0174-shellcode-deep-unwind-return-stack-restore-fix.md](ADR-0174-shellcode-deep-unwind-return-stack-restore-fix.md) | ADR-0174: Shellcode Deep Unwind 返回路径栈帧恢复修复 |
+| [ADR-0178-x1-private-stack-frame-copyback.md](ADR-0178-x1-private-stack-frame-copyback.md) | ADR-0178: X1 深层私有栈返回前回写原生保存帧 |
+| [ADR-0179-vmcall-hook-deferred-driver-events.md](ADR-0179-vmcall-hook-deferred-driver-events.md) | ADR-0179：VMCALL Hook 延迟事件回调到 Machenike 驱动 |
+| [ADR-0180-x2-midfunction-original-rsp-anchor.md](ADR-0180-x2-midfunction-original-rsp-anchor.md) | ADR-0180: X2 中段挂钩的原生栈锚点与返回地址诊断修复 |
+| [ADR-0181-x2-deep-unwind-failsafe.md](ADR-0181-x2-deep-unwind-failsafe.md) | ADR-0181：X2 深度模式崩溃隔离门禁 |
+| [ADR-0182-x2-shared-log-page.md](ADR-0182-x2-shared-log-page.md) | ADR-0182：X2 共享区无锁环形日志队列 |
+| [ADR-0185-eth-usb-reassembly-desync-recovery.md](ADR-0185-eth-usb-reassembly-desync-recovery.md) | ADR-0185：以太网组装竞态与 USB FIFO 失步恢复闭环 |
+| [ADR-0186-driver-auth-failure-reporting.md](ADR-0186-driver-auth-failure-reporting.md) | ADR-0186：驱动鉴权失败源点异常上报 |
