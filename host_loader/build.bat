@@ -1,16 +1,14 @@
 @echo off
 REM Build LeechLoader Project Batch Script
 
-SET MSBUILD="C:\Program Files\Microsoft Visual Studio\2022\Professional\MSBuild\Current\Bin\MSBuild.exe"
-
-REM Check Community Edition if Professional does not exist
-if not exist %MSBUILD% (
-    SET MSBUILD="C:\Program Files\Microsoft Visual Studio\2022\Community\MSBuild\Current\Bin\MSBuild.exe"
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+set "MSBUILD="
+if exist "%VSWHERE%" (
+    for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe`) do set "MSBUILD=%%i"
 )
-
-if not exist %MSBUILD% (
+if not defined MSBUILD (
     echo Error: MSBuild.exe not found.
-    echo Please ensure Visual Studio 2022 is installed correctly.
+    echo Please ensure Visual Studio is installed correctly.
     pause
     exit /b 1
 )
@@ -39,7 +37,7 @@ if "%CHOICE%"=="1" (
 
 echo.
 echo Compiling %CONFIG% x64 configuration...
-%MSBUILD% LeechLoader\LeechLoader.vcxproj /p:Configuration=%CONFIG% /p:Platform=x64 /t:Build /v:minimal
+"%MSBUILD%" LeechLoader\LeechLoader.vcxproj /p:Configuration=%CONFIG% /p:Platform=x64 /t:Build /v:minimal
 
 if %ERRORLEVEL% NEQ 0 (
     echo.

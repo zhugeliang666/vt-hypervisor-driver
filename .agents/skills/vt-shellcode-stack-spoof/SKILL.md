@@ -45,6 +45,9 @@ description: >-
 > 1. **严禁在 `ScanTextForSpoofGadgets` 开头清零 `OutGadgets`**：必须允许 `CallRaxAddRsp28Ret` 与 `JmpQwordPtrRbx` 分别来自不同合法模块（如 `ntdll.dll` + `kernel32.dll`）；
 > 2. **严禁回退（Fallback）到 Shellcode 自身内部的汇编标签**：若回退到 Shellcode 内部的 `SpoofPlan1CallRaxGadget`，`call rax` 压入的返回地址将直接落在 Shellcode `.text`（如 `+0x3CF6`），导致伪造完全失效。
 
+> [!NOTE]
+> **当前实现快照（`DebugShellcode/DebugShellcode.cpp:264-492`）**：源码中的 `ScanTextForSpoofGadgets` 已升级为多栈参数清理长度扫描（`NativeCleanupBytesForStackArgs` + `IsValidCfgIndirectCallRetCleanup`），并在选中 `FF 23` 时联动 `QueryInstructionUnwindFrameSize` 计算 `.pdata` 栈帧大小。以下为精简原理示例。
+
 ```cpp
 struct SPOOF_GADGET_PAIR {
     ULONG64 CallRaxAddRsp28Ret; // 指向 `FF D0 48 83 C4 28 C3` 或 `FF 15 .. .. .. .. 48 83 C4 28 C3` 首地址
@@ -124,6 +127,9 @@ static BOOLEAN ScanTextForSpoofGadgets(
 ```
 
 ### 3. MASM 汇编桩实现（支持前 4 寄存器参数 + 栈参数自动对齐）
+> [!NOTE]
+> **当前真实结构契约（`DebugShellcode/Common.h:524-541`）**：`SPOOF_CALL_CONTEXT` 已扩展至 **14 个字段（`0x70` 字节）**，在以下 6 个基础字段之后依次为：`OriginalRsp (+0x30)`、`SavedPrivateRsp (+0x38)`、`GhostRetVa (+0x40)`、`JmpFrameSize (+0x48)`、`ArgumentFrame (+0x50)`、`ReturnXmm0 (+0x58)`、`NativeCleanupBytes (+0x60)`、`NativeGadgetTable (+0x68)`。以下为最小原理桩示例。
+
 ```asm
 ; struct SPOOF_CALL_CONTEXT {
 ;     ULONG64 FixupRip;           // +0x00: 指向 SpoofNativeFixup (供二级 jmp [rbx] 解引用)
@@ -245,12 +251,12 @@ SpoofCallGhostAsm ENDP
 - 通用模块获取同样无需写死进程名：直接通过 `NtCurrentTeb()->ProcessEnvironmentBlock->ImageBaseAddress`（`PEB + 0x10`）获取当前宿主主模块 `.exe` 基址，配合每个进程必载的 `ntdll.dll` 与 `kernel32.dll` 即可完成全通用 Gadget 扫描。
 
 ### 2. 双栈隔离与原生栈顶嫁接流程（线程栈 0 字节 Shellcode 残留）
-利用已分配的 `.data` 读写页（`0x1000` 字节，[`SHELLCODE_RUNTIME_DATA`](../../../DebugShellcode/Common.h) 仅占前 `0x180` 字节，尾部预留 `data_base + 0xFA0` 作为 Shellcode 私有运行栈）：
+利用已分配的 `.data` 读写页（`0x1000` 字节，[`GENERIC_RUNTIME_DATA`](../../../DebugShellcode/Common.h) 位于静态 Arena 内，私有栈顶由编译期推导常量 `kPrivateStackTopOffset` 决定并写入 `RuntimeSlot::PrivateStackTop` (`+0x20`)；`DebugShellcodeAsm.asm:72-74` 读取 `[r11+20h]` 并在为 0 时回退原生栈）：
 
 1. **进入 `X1` 时（切入私有栈跑 C++ 逻辑）**：
-   - 首指令将入口 `RSP` 存入 `RuntimeSlot->OriginalRsp`；
-   - 保存现场寄存器后，将 `RSP` 切换至私有数据页栈顶（`RuntimeSlot + 0xFA0`）再去 `call RuntimeDispatch`；
-   - **效果**：`X1`、`RuntimeDispatch` 产生的所有局部栈帧与 `0x2E69A7Bxxxx` 返回地址**全部落在私有数据页中，线程真实栈（`TEB->StackLimit ~ OriginalRsp`）上连 1 字节的 Shellcode 地址都不会写入**。
+   - 首指令将入口 `RSP` 存入 `RuntimeSlot->OriginalRsp`（`+0x18`）；
+   - 保存现场寄存器后，读取 `[r11+20h]`（`PrivateStackTop`，若为 0 则回退至原生栈），将 `0x31` 个 QWORD 的完整保存帧复制到私有栈后再 `call RuntimeDispatch`；返回后将 `0x31` 个 QWORD 回写至原生栈再沿统一路径恢复（`DebugShellcodeAsm.asm:72-120`）；
+   - **效果**：`X1`、`RuntimeDispatch` 产生的所有局部栈帧与 `0x2E69A7Bxxxx` 返回地址**全部落在私有数据页中**，仅在回写保存帧时保持原生栈现场完整。
 2. **调用 R3 目标函数时（切回 `OriginalRsp` 原生栈顶嫁接）**：
    - 在 `SpoofCallNativeInvoke` 发起 R3 调用前，将当前私有栈 `RSP` 暂存至 `Context.SavedPrivateRsp`；
    - 将硬件 `RSP` 切回 **`OriginalRsp` 正下方**，压入二级 `JmpQwordPtrRbx` 与一级 `CallRaxAddRsp28Ret` 帧后跳入目标 R3 函数；
@@ -427,8 +433,8 @@ static BOOLEAN QueryInstructionUnwindFrameSize(
    - **严禁在 `OriginalRsp` 下方保留 `X1` 寄存器保存区的同时，将 `RSP` 切回 `OriginalRsp - FrameSize - 8` 调用外部 R3 函数**：否则外部 R3 函数（如 `MessageBoxW`）向下生长的数 KB 栈帧会直接覆盖 `[OriginalRsp - 0x178 ~ OriginalRsp]` 处的 `rcx~r15` / `xmm0~xmm15` 保存区，导致退出 `X1` 时恢复出被污染的寄存器。
    - **正确做法**：进入 `X1` 时必须先将寄存器保存区直接落入 `dataBase` 私有数据页（或先切到 `PrivateStackTop` 再压入保存区），或者在切回 `OriginalRsp` 前将保存区备份至私有栈、返回后再拷回，确保原生线程栈在 `OriginalRsp` 下方可供外部函数任意深度向下生长。
 6. **`X1` 入口原子重入与并发门禁铁律（Reentrancy Gate）**：
-   - 由于 `OriginalRsp` 与 `PrivateStackTop`（`dataBase + 0xFA0`）在单个 `RuntimeSlot` 中为全局唯一槽位，若挂钩点为 `WndProc` 且内部调用模态 API（如 `MessageBoxW` 内部消息泵再次派发窗口消息重入 `WndProc` -> `X1`）或多线程同时命中 Hook，后进入的执行流会直接覆写 `OriginalRsp` 并将 `RSP` 重置回 `PrivateStackTop`，瞬间踩毁正在执行的前序私有栈帧。
-   - **正确做法**：`X1` 在写 `OriginalRsp` 与切换 `PrivateStackTop` 之前，必须通过 `lock bts` / `lock cmpxchg` 抢占 `RuntimeSlot::EntryBusy` 原子锁（并检查 `state != 3`）；抢锁失败（重入或并发）时必须立即短路跳至 `X1StolenBytes` 原样透传执行。
+   - 由于 `OriginalRsp` 与 `PrivateStackTop`（由 `kPrivateStackTopOffset` 推导并写入 `[r11+20h]`）在单个 `RuntimeSlot` 中为全局唯一槽位，若挂钩点为 `WndProc` 且内部调用模态 API（如 `MessageBoxW` 内部消息泵再次派发窗口消息重入 `WndProc` -> `X1`）或多线程同时命中 Hook，后进入的执行流会直接覆写 `OriginalRsp` 并将 `RSP` 重置回 `PrivateStackTop`，瞬间踩毁正在执行的前序私有栈帧。
+   - **正确做法**：`X1` 在写 `OriginalRsp` 与切换 `PrivateStackTop` 之前，必须通过 `lock bts dword ptr [r11+38h], 0` 抢占 `RuntimeSlot::EntryBusy`（`+0x38`）原子锁（并检查 `state != 3`），退出时通过 `lock btr dword ptr [r15+38h], 0` 释放；抢锁失败（重入或并发）时必须立即短路跳至 `X1SkipRestore` / `X1StolenBytes` 原样透传执行。
 
 ---
 
@@ -439,7 +445,7 @@ static BOOLEAN QueryInstructionUnwindFrameSize(
    - 打桩完成后至少降权为 `PAGE_EXECUTE_READ`，或优先采用 **合法冷门模块 `.text` 节寄生（Module Stomping）+ `VT_EH_VIEW_EXEC_SHADOW_READ_ORIGINAL` 双视图**，将 Shellcode 仅写入合法 `MEM_IMAGE` 页的影子执行视图中，实现 0 私有可执行 VAD。
 2. **脱离目标进程 CRT 堆（`ucrtbase!malloc`），上下文收敛至私有数据页**：
    - 避免在 `RuntimeInitWithInput` 中使用目标进程 `ucrtbase!malloc` 分配 `GENERIC_FUNCTION_TABLE` 等含大量明文系统 API 指针的结构体（防范 `RtlWalkHeap` 进程堆特征扫描）；
-   - 直接复用 `dataBase`（`0x1000` 字节）中 `RuntimeSlot`（`0x00~0x38`）与私有栈（`0x800~0xFA0`）之间的空闲区域（`0x40~0x7FF`）静态承载 `GENERIC_RUNTIME_CONTEXT` 及子表，实现进程堆 0 分配。
+   - 直接复用 `dataBase`（`0x1000` 字节）中 `RuntimeSlot`（`0x00~0x3F`，含 `EntryBusy +0x38` 与 `Reserved +0x3C`，总尺寸 `0x40`）与私有栈（`0x80 ~ kPrivateStackTopOffset`）之外的高地址 `SHELLCODE_STATIC_ARENA` 静态承载 `GENERIC_RUNTIME_CONTEXT` 及子表，实现进程堆 0 分配。
 3. **全进程通用自举与动态冷分支选点**：
    - 获取宿主主模块基址统一读取 `pPeb->ImageBaseAddress`（`PEB + 0x10`），严禁写死特定宿主进程名哈希（如 `wstr_notepad_exe`）；
    - 方案二的 `GhostRetVa` 优先由驱动在装载期结合 `hde64_disasm` 与 `.pdata` 算帧函数自动扫描目标模块冷分支中的 `E8 rel32` / `FF 15 disp32` 动态选点，替代跨版本脆弱的硬编码 RVA。
@@ -452,13 +458,20 @@ static BOOLEAN QueryInstructionUnwindFrameSize(
 
 ## 七、 已注入 Shellcode 新增多挂钩点扩展规范（形态 A：埋点拦截 + 现场读写 + 多槽位隔离）
 
-在已完成 `DebugShellcode` `.text` 映射、双视图保护与主槽位（`Slot[0]`）初始化的前提下，若需在目标进程中**新增第 $2 \sim N$ 个挂钩点**（如挂钩游戏内部函数、指令中段寄存器采集点或第二周期函数）并跳入 Shellcode 内部自定义 C++ 函数，统一采用 **「MASM 宏生成独立入口桩（`X1`/`X2`...）+ `HOOK_CPU_CONTEXT*` 寄存器现场传入 + 多槽位 `RuntimeSlot` 隔离」** 方案（0 额外代码页分配，直接复用已有 `.text` 双视图）。
+> [!NOTE]
+> **当前源码实现现状**：
+> - `DebugShellcode/DebugShellcodeAsm.asm:9-319` 采用**手写独立 `X1` / `X2` `PROC`**（未使用 `DEFINE_SHELLCODE_HOOK_ENTRY` 宏）；
+> - 副槽导出名为 **`CustomHookDispatch2`**（无下划线，`DebugShellcode/DebugShellcode.cpp:180`、`DebugShellcode/DebugShellcode.h:205`）；
+> - 副槽拥有**独立 Arena、`UserVar`、`SpoofContext` 与私有栈**，仅从主槽继承模式控制字段并自行调用 `RuntimeInitWithInput`；
+> - `Stealth/VtEngine.cpp:3183-3256` 当前仅支持单个副槽 **`s_AdditionalShellcodeHook`**（而非 `s_ActiveHooks[k]` 数组）。
+
+在已完成 `DebugShellcode` `.text` 映射、双视图保护与主槽位（`Slot[0]`）初始化的前提下，若需在目标进程中**新增第 $2 \sim N$ 个挂钩点**并跳入 Shellcode 内部自定义 C++ 函数，统一采用 **「独立入口桩（`X1`/`X2`...）+ `HOOK_CPU_CONTEXT*` 寄存器现场传入 + 多槽位 `RuntimeSlot` 隔离」** 方案（0 额外代码页分配，直接复用已有 `.text` 双视图）。
 
 ### 1. 核心架构约束
 1. **严禁多个挂钩点共用同一个汇编入口 `X1`**：每个挂钩点拥有独立的被覆盖指令（`StolenBytes`）和返回地址（`ResumeVa`），必须各自绑定专属入口桩（`X1`, `X2`, `X3`...）。
-2. **共享全局只读 `UserVar`，隔离动态栈与并发状态**：
-   - **`Slot[0]`（主槽）**：执行一次性的 `RuntimeInitDispatch`，持有初始化完毕的 `PGENERIC_RUNTIME_CONTEXT value`（内含 `Func` API 表、`Offset` 表、`SpoofCallGadgets` 表）；
-   - **`Slot[k]`（副槽，$k \ge 1$）**：复用 `Slot[0].value`（或在初始化完成后将 `UserVar` 指针同步填入 `Slot[k].value`），但每个 `Slot[k]` 拥有**独立的 `EntryBusy` 原子锁、独立的 `OriginalRsp`、独立的 `PrivateStackTop` 以及独立的 `SPOOF_CALL_CONTEXT`**，彻底杜绝多线程并发触发不同 Hook 时互相踩栈。
+2. **完全隔离上下文与动态栈（主副槽各自持有独立 Arena）**：
+   - **`Slot[0]`（主槽）**：执行 `RuntimeInitDispatch`，持有独立的 `SHELLCODE_STATIC_ARENA` / `PGENERIC_RUNTIME_CONTEXT value`；
+   - **`Slot[k]`（副槽，当前实现为 `X2` / `CustomHookDispatch2`）**：仅从 `Slot[0]` 继承模式控制字段（`RuntimeFlags`、`SpoofMode`、`GhostRetVa`、`JmpFrameSize`），拥有**独立的 `Arena`、`UserVar`、`SpoofContext`、`EntryBusy` 原子锁、`OriginalRsp` 与 `PrivateStackTop`**，自行调用 `RuntimeInitWithInput` 初始化，彻底杜绝 `X1`/`X2` 并发互相踩栈。
 
 ### 2. 寄存器现场结构体契约（`HOOK_CPU_CONTEXT`）
 汇编入口桩将保存完 `xmm0~xmm15`、`r15~rcx`、`rflags` 后的栈顶指针作为第 2 个参数（`rdx`）传入 C++ 处理函数，支持在 C++ 中直接读取或修改被挂钩点的寄存器与原始栈：
@@ -489,13 +502,13 @@ struct HOOK_CPU_CONTEXT {
 // C++ 挂钩分发函数统一签名：
 // rcx = 当前挂钩点专属的 RuntimeSlot* (Slot[k])
 // rdx = 挂钩瞬间的完整 CPU 寄存器现场指针 (可读可写，修改字段即直接改变恢复后的寄存器值)
-EXTERN_C __declspec(dllexport) bool __fastcall CustomHookDispatch_2(
+EXTERN_C __declspec(dllexport) bool __fastcall CustomHookDispatch2(
     ShellCodeSpoof::RuntimeSlot* slot,
     HOOK_CPU_CONTEXT* cpuCtx);
 ```
 
-### 3. MASM 多入口跳板宏模板（`DEFINE_SHELLCODE_HOOK_ENTRY`）
-在 [`DebugShellcodeAsm.asm`](../../../DebugShellcode/DebugShellcodeAsm.asm) 中使用宏统一生成 `X1`、`X2`...，每个入口具有唯一的 64 位立即数打桩标记（通过 `SlotTag`、`DispatchTag`、`ResumeTag` 区分），并将 `HOOK_CPU_CONTEXT*` 装入 `rdx` 传入 C++ 函数：
+### 3. MASM 入口跳板参考模板（当前实现为手写 `X1`/`X2` `PROC`）
+在 [`DebugShellcodeAsm.asm`](../../../DebugShellcode/DebugShellcodeAsm.asm)（`L9-319`）中当前直接手写独立的 `X1`、`X2` `PROC`（深层模式将 `0x31` 个 QWORD 的保存帧复制到私有栈并在回调后回写原生栈，解锁使用 `lock btr dword ptr [r15+38h], 0`，`X2` 尾部使用 6 字节 `FF 25 disp32`）。若未来扩展更多入口，可参考如下可选宏模板 `DEFINE_SHELLCODE_HOOK_ENTRY`：
 
 ```asm
 DEFINE_SHELLCODE_HOOK_ENTRY MACRO EntryName, EndName, SlotImm, DispatchImm, ResumeImm, StolenFillByte
@@ -561,17 +574,15 @@ EntryName&_CheckDeep:
     lea rax, [rsp+180h]
     mov [r11+18h], rax
 
-    ; 切换至当前 Slot[k] 专属的私有数据页栈顶 (Slot[k] + 0FA0h)
+    ; 读取驱动或初始化写入的私有数据页栈顶 ([r11+20h]，由 kPrivateStackTopOffset 编译期推导)，为 0 则回退原生栈
     lea r12, [rsp-20h]
     mov rax, [r11+20h]
     test rax, rax
-    jnz EntryName&_PrivReady
-    lea rax, [r11+0FA0h]
-    mov [r11+20h], rax
-EntryName&_PrivReady:
+    jz EntryName&_UseOrigStack
     mov rsp, rax
     and rsp, 0FFFFFFFFFFFFFFF0h
     sub rsp, 20h
+    mov r15, r11
     mov rcx, r11                        ; 参数 1 (rcx) = &Slot[k]
     mov rdx, r13                        ; 参数 2 (rdx) = HOOK_CPU_CONTEXT*
     call r10
@@ -580,13 +591,14 @@ EntryName&_PrivReady:
 
 EntryName&_UseOrigStack:
     sub rsp, 20h
+    mov r15, r11
     mov rcx, r11                        ; 参数 1 (rcx) = &Slot[k]
     mov rdx, r13                        ; 参数 2 (rdx) = HOOK_CPU_CONTEXT*
     call r10
 
 EntryName&_ReleaseBusy:
+    lock btr dword ptr [r15+38h], 0     ; 原子释放当前 Slot[k] 的 EntryBusy 锁
     add rsp, 20h
-    mov dword ptr [r11+38h], 0          ; 释放当前 Slot[k] 的 EntryBusy 锁
 
 EntryName&_SkipDispatch:
     movups xmm0, [rsp+0*10h]
@@ -631,51 +643,53 @@ EndName LABEL BYTE
 ENDM
 ```
 > [!TIP]
-> **无损 `RAX` 跳回技巧**：若被挂钩点处于函数中间且后续指令依赖 `rax` 的值，跳回 `ResumeVa` 时严禁使用 `mov rax, ResumeVa; jmp rax` 破坏 `rax`，应将 `StolenBytes` 尾部跳回指令替换为 **14 字节 RIP 相对间接跳转** `FF 25 00 00 00 00 <8字节 ResumeVa>`（`jmp qword ptr [rip+0]`），实现 **100% 全寄存器零污染跳回**。
+> **无损 `RAX` 跳回技巧（当前 `X2` 实现）**：若被挂钩点处于函数中间且后续指令依赖 `rax` 的值，跳回 `ResumeVa` 时严禁使用 `mov rax, ResumeVa; jmp rax` 破坏 `rax`。`DebugShellcodeAsm.asm:313-315` 与 `Stealth/VtEngine.cpp:1688-1695` 实际采用 **6 字节 RIP 相对间接跳转** `FF 25 disp32`（指向非隐蔽页上的 `s_NotepadShellcodeResumeSlotVa` 存放的 `ResumeVa`），实现 **100% 全寄存器零污染跳回**。
 
-### 4. C++ 副槽处理函数与 `Slot[0]` 上下文共享范式
-在 [`DebugShellcode.cpp`](../../../DebugShellcode/DebugShellcode.cpp) 中编写第 $k$ 个挂钩点的 C++ 函数时，通过 `Slot[k]->input`（驱动在安装副槽时指向主槽 `&Slot[0]`）直接共享已初始化的 `UserVar`：
+### 4. C++ 副槽处理函数与独立 Arena 初始化范式（当前 `CustomHookDispatch2`）
+在 [`DebugShellcode.cpp`](../../../DebugShellcode/DebugShellcode.cpp)（`L180-208`）中，副槽不复用主槽 `UserVar`，而是继承模式字段后自行调用 `RuntimeInitWithInput`：
 
 ```cpp
-EXTERN_C __declspec(dllexport) bool __fastcall CustomHookDispatch_2(
+EXTERN_C __declspec(dllexport) bool __fastcall CustomHookDispatch2(
     IN ShellCodeSpoof::RuntimeSlot* slot,
-    IN HOOK_CPU_CONTEXT* cpuCtx)
+    IN ShellCodeSpoof::HOOK_CPU_CONTEXT* cpuCtx)
 {
     if (!slot || !cpuCtx)
         return false;
 
-    // 若当前副槽尚未绑定 UserVar，从 input 指向的主槽 Slot[0] 继承已就绪的 UserVar
-    PGENERIC_RUNTIME_CONTEXT userVar = slot->value;
-    if (!userVar && slot->input)
-    {
-        const auto* primarySlot = static_cast<const ShellCodeSpoof::RuntimeSlot*>(slot->input);
-        if (primarySlot->state == 2 && primarySlot->value)
-        {
-            userVar = primarySlot->value;
-            slot->value = userVar;
-            _InterlockedExchange(&slot->state, 2);
+    const auto* primarySlot = static_cast<const ShellCodeSpoof::RuntimeSlot*>(slot->input);
+    if (!primarySlot || primarySlot->state != 2 || !primarySlot->value)
+        return false;
+
+    // 副槽拥有独立的 Arena、SpoofContext 和私有栈；只从主槽继承模式控制字段
+    if (!slot->value) {
+        slot->RuntimeFlags = primarySlot->RuntimeFlags;
+        slot->SpoofMode = primarySlot->SpoofMode;
+        slot->GhostRetVa = primarySlot->GhostRetVa;
+        slot->JmpFrameSize = primarySlot->JmpFrameSize;
+        if (_InterlockedCompareExchange(&slot->state, 1, 0) == 0) {
+            const bool initialized = RuntimeInitWithInput(&slot->value, slot->input, slot);
+            _InterlockedExchange(&slot->state, initialized ? 2 : 3);
         }
     }
+
+    PGENERIC_RUNTIME_CONTEXT userVar = slot->value;
     if (!userVar || slot->state != 2)
         return false;
 
-    // 1. 直接读取/修改挂钩点的寄存器现场（例如提取 rcx 中的对象指针或 rdx 中的参数）
-    const ULONG64 hookedObjectPtr = cpuCtx->Rcx;
-
-    // 2. 如需调用外部 R3 API，同样先调用 PrepareSpoofCallContext(userVar, slot) 再调 SpoofCall
+    // 如需调用外部 R3 API，调用单参数 PrepareSpoofCallContext(userVar) 后再调 SpoofCall
     // ...
     return true;
 }
 ```
 
-### 5. 驱动侧（`VtEngine`）多挂钩点槽位管理流程
+### 5. 驱动侧（`VtEngine`）副槽管理流程
 1. **数据区按槽分页分配**：
-   - 主装阶段一次分配 `N * PAGE_SIZE` 的 `dataBase`（每个 `Slot[k]` 独占一个 `4KB` 页：`SlotVa_k = dataBase + k * PAGE_SIZE`），`Slot[k]` 页首存放 `RuntimeSlot` 结构体，私有栈顶按 `kPrivateStackTopOffset` 动态写入 `RuntimeSlot::PrivateStackTop`（`+0x20`）。
-2. **安装新增 Hook 点（`InstallAdditionalShellcodeHook`）**：
+   - 每个 `Slot[k]` 独占一个 `4KB` 页（`SlotVa_k = dataBase + k * PAGE_SIZE`），`Slot[k]` 页首存放 `0x40` 字节的 `RuntimeSlot` 结构体（含 `EntryBusy +0x38` 与 `Reserved +0x3C`），私有栈顶按 `kPrivateStackTopOffset` 动态写入 `RuntimeSlot::PrivateStackTop`（`+0x20`）。
+2. **安装副槽 Hook 点（`InstallAdditionalShellcodeHook`）**：
    - 使用 `hde64_disasm`（`VtDecodeHookPatchSize`）解算新挂钩点 `HookVa_k` 的指令边界与 `OriginalBytes_k`；
-   - 在已映射的 `codeBase` 中定位 `X{k}` 入口桩偏移与目标导出函数 `CustomHookDispatch_{k}` 偏移；
-   - 将 `SlotVa_k`（且设置 `Slot[k].input = dataBase` 指向 `Slot[0]`）、`DispatchVa_k`、`OriginalBytes_k` 以及 14 字节无损跳回指令 `FF 25 00 00 00 00 + ResumeVa_k` 打桩写入 `X{k}`（若 `codeBase` 已开启双视图，通过 `VtEngine::EhWrite` 同步写入影子执行页）；
-   - 调用 `InstallHookToShellcode` 将 `HookVa_k` 导向 `X{k}`，并记入 `s_ActiveHooks[k]` 槽位表以便卸载时逆序原子恢复。
+   - 在已映射的 `codeBase` 中定位 `X2` 入口桩偏移（`g_DebugShellcodeX2Rva`）与目标导出函数 `CustomHookDispatch2` 偏移（`g_DebugShellcodeCustomHookDispatch2Rva`）；
+   - 将 `SlotVa_k`（`Slot[k].input` 指向 `Slot[0]`）、`dispatchVa`、`OriginalBytes_k` 以及 **6 字节** 无损跳回指令 `FF 25 disp32`（指向 `s_NotepadShellcodeResumeSlotVa`）打桩写入 `X2`（若 `codeBase` 已开启双视图，通过 `VtEmbeddedEhWriteSplit` 同步写入影子执行页）；
+   - 将 `HookVa_k` 导向 `X2`，并记入单个副槽结构体 `s_AdditionalShellcodeHook`（`Stealth/VtEngine.cpp:3183-3256`）以便卸载时恢复。
 
 ---
 
@@ -704,7 +718,7 @@ EXTERN_C __declspec(dllexport) bool __fastcall CustomHookDispatch_2(
 +-------------------------------------------------------------------+ 0x0080 (kPrivateStackLimitOffset)
 |   GuardMargin (0x40 B): 栈底安全缓冲隔离带                         |
 +-------------------------------------------------------------------+ 0x0040
-| 【第 1 区：RuntimeSlot 控制头】 (0x38 B + EntryBusy 0x04 B + Pad)  |
+| 【第 1 区：RuntimeSlot 控制头】 (0x40 B，含 EntryBusy +0x38 / Reserved +0x3C) |
 |   固定在 +0x000，100% 保持驱动端既有字段偏移 ABI 兼容              |
 +-------------------------------------------------------------------+ 0x0000
 低地址 dataBase
@@ -727,7 +741,7 @@ struct SHELLCODE_STATIC_ARENA {
 
 // 2. 编译期自动对齐与容量推导常量
 constexpr std::size_t kDataPageSize          = 0x1000; // 单页固定 4KB
-constexpr std::size_t kSlotHeaderAlignedSize = 0x0040; // RuntimeSlot(0x38) + EntryBusy(0x04) + Pad(0x04)
+constexpr std::size_t kSlotHeaderAlignedSize = 0x0040; // RuntimeSlot 自身尺寸为 0x40 (含 EntryBusy +0x38 与 Reserved +0x3C)
 constexpr std::size_t kStackGuardMarginSize  = 0x0040; // 栈底与 RuntimeSlot 之间的 64B 安全隔离带
 constexpr std::size_t kTopCallShadowSize     = 0x0020; // 栈顶预留 32B Windows x64 ABI Shadow Space
 constexpr std::size_t kMinPrivateStackSize   = 0x0400; // 【硬红线】私有栈至少保留 1KB (1024 B)
@@ -755,12 +769,10 @@ static_assert(
     (kPrivateStackTopOffset & 0x0Fu) == 0,
     "编译阻断：推导出的 kPrivateStackTopOffset 必须严格 16 字节对齐！");
 
-// 4. 整页内存映射结构体（自动适配剩余栈空间，总大小恒为 0x1000）
+// 4. 整页内存映射结构体（自动适配剩余栈空间，总大小恒为 0x1000；详见 DebugShellcode/DebugShellcode.h:15-43,134-143）
 #pragma pack(push, 1)
 struct SHELLCODE_DATA_PAGE {
-    RuntimeSlot            Slot;                             // +0x000 (0x38)
-    volatile LONG          EntryBusy;                        // +0x038 (0x04)
-    ULONG                  SlotPad;                          // +0x03C (0x04)
+    RuntimeSlot            Slot;                             // +0x000 (0x40，内含 EntryBusy +0x38 与 Reserved +0x3C)
     UCHAR                  GuardMargin[kStackGuardMarginSize]; // +0x040 ~ 0x07F
     UCHAR                  PrivateStack[kPrivateStackSize];  // +0x080 ~ kPrivateStackTopOffset (自动伸缩)
     UCHAR                  TopShadow[kTopCallShadowSize];    // kPrivateStackTopOffset ~ kArenaOffset (0x20)
@@ -775,7 +787,7 @@ static_assert(offsetof(SHELLCODE_DATA_PAGE, Arena) == kArenaOffset, "Arena 偏�
 ```
 - **汇编层零改动配合**：驱动或初始化逻辑直接将 `dataBase + kPrivateStackTopOffset` 写入 `RuntimeSlot::PrivateStackTop`（`[r11+20h]`），汇编桩 `mov rax, [r11+20h]` 自动读取动态栈顶，无需修改 `.asm` 中的常数。
 - **强制禁用编译器 `__chkstk` 栈探测（防 `gs:[0x10]` 越界探测崩溃）**：
-  在 `DebugShellcode.vcxproj` 中必须配置 `/Gs9999999`（ClangCL 附加 `-mno-stack-arg-probe`），防止单函数局部栈帧（或 OLLVM 平坦化溢出槽）$\ge 4\text{KB}$ 时触发 `__chkstk` 从原生线程栈底 `gs:[0x10]` 向下循环摸页至 `dataBase` 引发 `0xC0000005` 崩溃。
+  在 `DebugShellcode.vcxproj`（`XLLVMRelease|x64`，`L324`）中**当前仅配置了 `/Gs9999999`**（尚未附加 `-mno-stack-arg-probe`），防止单函数局部栈帧（或 OLLVM 平坦化溢出槽）$\ge 4\text{KB}$ 时触发 `__chkstk` 从原生线程栈底 `gs:[0x10]` 向下循环摸页至 `dataBase` 引发 `0xC0000005` 崩溃。若后续升级 ClangCL 发现栈探测未被完全抑制，需补加 `-mno-stack-arg-probe`。
 
 ### 3. 指针表 8 字节零膨胀「按槽位加盐异或（Per-Slot Salted XOR）」规范
 - **严禁使用 24 字节的 `_EncryptedU64` 存储函数表**：避免结构体体积膨胀 3 倍挤压私有栈空间，同时保留 `GENERIC_FUNCTION_TABLE` 中 `FuncTypeDef_*` 的原始 C++ 函数指针类型签名以支持 `SpoofCall` 模板自动推导。
@@ -821,7 +833,8 @@ __forceinline TFuncPtr DecryptFuncSlot(
     (::SpoofCall((userVar), XOR_FN((userVar), MemberName), __VA_ARGS__))
 ```
 
-- **解析期原位加密落盘（零明文窗口）**：
-  1. 在 `RuntimeInitWithInput` 开头先通过 `__rdtsc() ^ ((ULONG64)CurrentPid << 16) ^ *(volatile ULONG64*)0x7FFE0008ULL`（读取 `KUSER_SHARED_DATA.InterruptTime`，无需依赖任何 API）生成高熵 `seed |= 0x8000000000000001ULL` 存入 `Arena.Data.XorKey`；
-  2. 遍历 `PEB->Ldr` 调用 `Utils_GetModuleExport` 解析出 `rawFn` 的当场，立即调用 `CryptIndexedPtr(rawFn, seed, i)` 直接写入 `Arena.Func` 对应槽位（不在栈上构造明文 `pfnTable` 临时表）；
-  3. `Arena.Param` 中的 `SpoofCallRaxAddRsp28Ret`、`SpoofJmpQwordPtrRbx` 与 `SpoofCallGadgets[0..8].Address` 同样异或加密存储，仅在 `PrepareSpoofCallContext` 发起调用前瞬时解密填入 `SpoofContext`，调用返回后由 `ClearSpoofCallTransient` 立即清零。
+- **当前源码实现现状（`DebugShellcode/DebugShellcode.cpp:620-776`）**：
+  1. `RuntimeInitWithInput` 仍在栈上构造明文 `GENERIC_FUNCTION_TABLE pfnTable`，随后通过 `memcpy` 拷贝至 `arena->Func`；
+  2. 熵源当前为 `__rdtsc() ^ ((ULONGLONG)CurrentPid << 16) ^ pfnTable.GetTickCount64()`（并经 xorshift 混淆，**未使用 `0x7FFE0008`**）；
+  3. 仅在初始化末尾对 `Func` 数组循环调用 `SpoofCallDetail::CryptIndexedPtr(encryptedFuncTable[i], UserVar->u->XorKey, i)` 完成 8 字节原位加密落盘；
+  4. `Param` 中的 Gadget 地址当前仍明文保存于 `Arena.Param`，尚未实现“解析期零明文窗口 + Gadget 加密”。上述原位加密模式为推荐加固方向。

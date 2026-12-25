@@ -1,5 +1,13 @@
 # 动态获取导入表 API 设计规范 (精简版 Design Spec)
 
+> [!WARNING]
+> **当前代码实现对齐说明**：
+> - 文档引用的 `lsp_utils.cpp` 已不存在于 `host_loader/LeechLoader/`；
+> - `lc_winapi.h`（724 行）实际未采用设计所写的 `LC_WINAPI_PROC` 宏与 81 个 API 名称宏拦截，而是使用 **9 个 `HASH_DLL_*`**（`KERNEL32`/`ADVAPI32`/`WS2_32`/`IPHLPAPI`/`SHELL32`/`SETUPAPI`/`WINUSB`/`NTDLL`/`OLE32`）+ `HASH_API_*` + `LcWinApi_GetProcAddressByHashPure` + `LdrLoadDll` 转发解析；
+> - `lc_winapi_import.c`（567 行）实际定义了 **191 条 `LC_WINAPI_IMPORT*` 代理存根**（覆盖 CRT 与第三方库依赖）；
+> - 设计清单中缺失的 **2 个 DLL 哈希**：`Shlwapi.dll`、`Rpcrt4.dll`；
+> - 设计清单中未纳入 `lc_winapi_import.c` 存根的 **16 个 API**：`CreateToolhelp32Snapshot`、`Process32FirstW`、`Process32NextW`、`OpenProcess`、`QueryFullProcessImageNameW`、`GlobalAlloc`、`GlobalFree`、`OutputDebugStringA`、`WSCEnumProtocols`、`WSCInstallProvider`、`WSCDeinstallProvider`、`WSCWriteProviderOrder`、`GetExtendedTcpTable`、`SHGetKnownFolderPath`、`PathRemoveFileSpecW`、`UuidCreate`。
+
 ## 1. 目标 (Objective)
 在 `LeechLoader` 项目中引入并实现基于 `lc_winapi` 架构的动态 API 解析机制。
 **区别于全量拷贝**，本项目将采取**精准分析 + 按需新建**的策略：只对 `LeechLoader` 实际调用的 API 进行包装与宏拦截，从而减少二进制冗余并规避绝大部分宏冲突问题。
