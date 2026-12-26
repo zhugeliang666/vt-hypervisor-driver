@@ -35,3 +35,4 @@ target/
 *.user
 /bin/
 build/
+vt/__pycache__/verify_vt_layout.cpython-312.pyc
