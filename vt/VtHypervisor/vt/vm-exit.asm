@@ -190,6 +190,10 @@ extern ?handle_vm_exit@hv@@YA_NQEAUguest_context@1@@Z : proc
   ; if handle_exit returned false, perform a vm-enter as usual
   vmresume
 
+vmresume_failed:
+  cli
+  ud2
+
 stop_virtualization:
   ; we'll be dirtying these registers in order to setup the
   ; stack so we need to store and 恢复 them before we can use them.

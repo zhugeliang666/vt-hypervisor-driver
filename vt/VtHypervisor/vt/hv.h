@@ -785,14 +785,6 @@ bool vt_log_pop(char* out);
 
 void* take_preallocated_tramp_page();
 
-bool add_protect_process(uint64_t process);
-
-void remove_protect_process(uint64_t process);
-
-
-ghv_protect_list_node* find_protect_process(uint64_t process);
-
-
 ghv_vtcall_list_node* add_vtcall_node();
 
 ghv_vtcallstack_node* add_vtcallstack_node();
@@ -807,16 +799,9 @@ void mark_vtcall_cross_cpu_return(int entry_cpu_number, ghv_vtcallstack_node* st
 void process_pending_vtcall_restore(vcpu* cpu);
 void process_pending_vtcall_release(vcpu* cpu);
 
-bool add_cr3_monitor_thread(uint64_t process, uint64_t thread);
-
 bool remove_vtcall_node(ghv_vtcall_list_node* node);
 
 ghv_vtcall_list_node* find_vtcall_node(UINT64 process, UINT64 thread, UINT64 retRip);
-
-void remove_cr3_monitor_thread(uint64_t process, uint64_t thread);
-
-ghv_cr3_monitor_thread_list_node* find_cr3_monitor_thread(uint64_t process, uint64_t thread);
-
 
 } // namespace hv
 

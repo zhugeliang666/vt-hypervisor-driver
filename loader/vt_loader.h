@@ -615,7 +615,7 @@ class VtLoader
             check.diag.vmcs_host_rsp != 0 &&
             check.payload.hv_diag_cache_ready != 0;
 
-        bool const amd = (check.diag.flags & 2ull) != 0;
+        bool const amd = (check.diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0;
         payload_u64 const intelActiveMask =
             MAPCTL_MIGRATE_CHECK_RIP_IN_PAYLOAD_BRIDGE |
             MAPCTL_MIGRATE_CHECK_RSP_IN_PAYLOAD;
@@ -824,7 +824,7 @@ class VtLoader
         bool abiMismatch = false;
         if (MigrateCheck(hDev, &check, &abiMismatch))
         {
-            if (check.diag.flags == 2 && check.diag.vcpu_count > 0)
+            if ((check.diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0 && check.diag.vcpu_count > 0)
             {
                 LOG_OK("[VT] AMD SVM Hypervisor active (vcpus=%llu, ghv=0x%llX)",
                        check.diag.vcpu_count, check.diag.ghv);

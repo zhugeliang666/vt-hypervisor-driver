@@ -458,6 +458,7 @@ struct payload_vcpu_status_scratch
     volatile payload_u64 tear_or_canary_error_count;
     __declspec(align(16)) payload_status status;
     volatile payload_u64 tail_canary;
+    __declspec(align(16)) mapctl_memcheck memcheck;
 };
 
 static payload_vcpu_active_probe_descriptor g_payload_active_probes[64] = {};
@@ -543,7 +544,6 @@ static volatile payload_u64 g_payload_cr_last_gpr = 0;
 static volatile payload_u64 g_payload_cr_last_value = 0;
 static payload_status g_payload_control_status_scratch = {};
 static mapctl_status g_payload_control_map_status_scratch = {};
-static mapctl_memcheck g_payload_memcheck_scratch = {};
 static volatile payload_u64 g_payload_vmexit_bridge_forward_last_reason = 0;
 static volatile payload_u64 g_payload_vmexit_bridge_forward_last_code = 0;
 static volatile payload_u64 g_payload_vmexit_bridge_forward_last_key = 0;
@@ -1643,8 +1643,59 @@ static payload_u64 PayloadPrepareHostStackDescriptors()
     return PAYLOAD_RESULT_OK;
 }
 
+static constexpr payload_u64 PAYLOAD_HOST_PT_POOL_PAGES = 64ull;
+static void* g_host_pt_pool_va = nullptr;
+static payload_u64 g_host_pt_pool_pas[PAYLOAD_HOST_PT_POOL_PAGES] = {};
+static volatile LONG g_host_pt_pool_count = 0;
+static volatile LONG g_host_pt_pool_used = 0;
+
+static void PayloadEnsureHostPtPool()
+{
+    if (g_host_pt_pool_va)
+        return;
+
+    void* block = PayloadDirectAlloc(PAYLOAD_HOST_PT_POOL_PAGES * PAGE_SIZE, PAGE_READWRITE);
+    if (!block)
+        return;
+
+    LONG ready = 0;
+    for (payload_u64 i = 0; i < PAYLOAD_HOST_PT_POOL_PAGES; ++i)
+    {
+        payload_u64 va = (payload_u64)block + i * PAGE_SIZE;
+        payload_u64 pa = (payload_u64)MmGetPhysicalAddress((PVOID)va).QuadPart;
+        if (!pa)
+        {
+            break;
+        }
+        g_host_pt_pool_pas[ready++] = pa & 0x000FFFFFFFFFF000ull;
+    }
+
+    if (ready == 0)
+    {
+        PayloadDirectFree(block, PAYLOAD_HOST_PT_POOL_PAGES * PAGE_SIZE);
+        return;
+    }
+
+    g_host_pt_pool_va = block;
+    _InterlockedExchange(&g_host_pt_pool_used, 0);
+    _InterlockedExchange(&g_host_pt_pool_count, ready);
+    g_owned_alloc_count++;
+    g_owned_alloc_bytes += PAYLOAD_HOST_PT_POOL_PAGES * PAGE_SIZE;
+}
+
+static void PayloadReleaseHostPtPool()
+{
+    void* block = g_host_pt_pool_va;
+    g_host_pt_pool_va = nullptr;
+    _InterlockedExchange(&g_host_pt_pool_count, 0);
+    _InterlockedExchange(&g_host_pt_pool_used, 0);
+    if (block)
+        PayloadDirectFree(block, PAYLOAD_HOST_PT_POOL_PAGES * PAGE_SIZE);
+}
+
 static void PayloadReleaseSelfAllocation()
 {
+    PayloadReleaseHostPtPool();
     void* stack_block = (void*)g_host_stack_base;
     payload_u64 stack_size = g_host_stack_size;
     void* block = (void*)g_direct_alloc_base;
@@ -3117,6 +3168,7 @@ extern "C" payload_u64 PayloadStart(void* boot_context)
         }
         else
         {
+            PayloadEnsureHostPtPool();
             PayloadCreateResidentControl();
             if (!g_runtime_block)
                 g_runtime_block = (payload_u64)PayloadArenaAlloc(0x100, 16);
@@ -3846,9 +3898,6 @@ extern "C" payload_u64 PayloadGetStatus(void* status_out)
 
 static bool PayloadIsAmdSvmBackend()
 {
-    if (g_hv_diag_cache_ready && ((g_cached_hv_diag.flags & 2ull) != 0))
-        return true;
-
     LONG64 const cached_vendor = g_payload_cpu_amd;
     if (cached_vendor != 0)
         return cached_vendor == 1;
@@ -4110,23 +4159,23 @@ static bool PayloadAllocHostPageTablePage(payload_u64* pa_out)
     if (!pa_out)
         return false;
 
-    void* page = PayloadDirectAlloc(PAGE_SIZE, PAGE_READWRITE);
-    if (!page)
+    // 严禁在 Ring -1 (#VMEXIT) 调用 MmAllocateIndependentPages / MmSetPageProtection；
+    // 仅从 PayloadStart 阶段预分配的固定宿主页表池中原子领用，耗尽返回 false 拒绝本次映射。
+    LONG const capacity = InterlockedCompareExchange(&g_host_pt_pool_count, 0, 0);
+    if (capacity <= 0)
         return false;
 
-    payload_u64 pa = 0;
-    if (!PayloadKernelVaToPa((payload_u64)page, &pa) ||
-        !PayloadHostPhysicalRangeMapped(pa, PAGE_SIZE))
-    {
-        PayloadDirectFree(page, PAGE_SIZE);
+    LONG const idx = _InterlockedIncrement(&g_host_pt_pool_used) - 1;
+    if (idx < 0 || idx >= capacity)
         return false;
-    }
+
+    payload_u64 const pa = g_host_pt_pool_pas[idx];
+    if (!pa || !PayloadHostPhysicalRangeMapped(pa, PAGE_SIZE))
+        return false;
 
     PayloadZeroPhysPage(pa);
-    g_owned_alloc_count++;
-    g_owned_alloc_bytes += PAGE_SIZE;
     _InterlockedIncrement64((volatile LONG64*)&g_payload_host_map_page_table_pages);
-    *pa_out = pa & 0x000FFFFFFFFFF000ull;
+    *pa_out = pa;
     return true;
 }
 
@@ -4758,11 +4807,11 @@ extern "C" void PayloadHandleHostInterrupt(payload_trap_frame* frame)
 
     if (frame->vector == 2)
     {
-        payload_u64 entry = 0;
-        entry |= 2ull;       // NMI vector
-        entry |= 2ull << 8;  // non-maskable interrupt
-        entry |= 1ull << 31; // valid
-        PayloadVmwrite(PAYLOAD_VMCS_CTRL_VMENTRY_INTERRUPTION_INFORMATION_FIELD, entry);
+        // 严禁在 Host NMI ISR 直接覆写 VMCS_CTRL_VMENTRY_INTERRUPTION_INFORMATION_FIELD，
+        // 改为置位 NMI-window exiting 在安全退出窗口统一注入，防止丢弃待注入事件。
+        payload_u64 controls = 0;
+        if (PayloadVmread(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, &controls))
+            PayloadVmwrite(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, controls | PAYLOAD_VMX_PROCBASED_NMI_WINDOW);
         return;
     }
 
@@ -4838,6 +4887,7 @@ extern "C" void PayloadHandleHostInterrupt(payload_trap_frame* frame)
         g_payload_host_panic_landing_last_rip = landing_rip;
         if (ctx &&
             landing_rip &&
+            !g_payload_vtpanic_active &&
             PayloadBridgeScheduleGuestBugCheck(
                 ctx,
                 PAYLOAD_VTPANIC_REASON_ROOT_EXCEPTION,
@@ -5152,7 +5202,7 @@ extern "C" payload_u64 PayloadActivateAmdSvm(payload_u64 mode)
     if ((mode != PAYLOAD_AMD_SVM_ACTIVATE_ARM &&
          mode != PAYLOAD_AMD_SVM_ACTIVATE_QUERY) ||
         !g_hv_diag_cache_ready ||
-        (g_cached_hv_diag.flags & 2ull) == 0 ||
+        (g_cached_hv_diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) == 0 ||
         !g_cached_hv_diag.ghv ||
         !g_cached_hv_diag.vcpus ||
         !g_cached_hv_diag.vcpu_count ||
@@ -5244,21 +5294,63 @@ extern "C" payload_u64 PayloadAmdControlDispatch(
     }
 }
 
+extern "C" void PayloadAmdPushHookEvent(
+    payload_u64 cpu_idx,
+    payload_u64 watch_id,
+    payload_u64 cr3,
+    payload_u64 rip,
+    payload_u64 rsp,
+    payload_u64 target_va,
+    payload_u64 tramp_va,
+    payload_u64 target_resume,
+    payload_u64 rax,
+    payload_u64 rcx,
+    payload_u64 rdx,
+    payload_u64 r8,
+    payload_u64 r9)
+{
+    if (!watch_id ||
+        _InterlockedCompareExchange(&g_payload_dbg_hook_event_enabled, 0, 0) == 0)
+    {
+        return;
+    }
+
+    payload_dbg_event ev = {};
+    ev.tsc = __rdtsc();
+    ev.cpu = (unsigned int)cpu_idx;
+    ev.type = PAYLOAD_DBG_EVT_HOOK;
+    ev.size = sizeof(ev);
+    ev.watch_id = watch_id;
+    ev.cr3 = cr3;
+    ev.rip = rip;
+    ev.rsp = rsp;
+    ev.gla = target_va;
+    ev.gpa = tramp_va;
+    ev.qualification = target_resume;
+    ev.rax = rax;
+    ev.rcx = rcx;
+    ev.rdx = rdx;
+    ev.r8 = r8;
+    ev.r9 = r9;
+    PayloadDbgEventPush(&ev);
+}
+
 extern "C" payload_u64 PayloadAmdDbgDispatch(
+    payload_u64 guest_cr3,
     payload_u64 subcmd,
-    const void* input,
-    payload_u64 input_size,
-    void* output,
-    payload_u64 output_size,
+    payload_u64 in_gva,
+    payload_u64 in_size,
+    payload_u64 out_gva,
+    payload_u64 out_size,
     payload_u64 flags_or_session)
 {
     PayloadDbgLock(&g_payload_dbg_lock);
     ++g_payload_dbg_dispatch_count;
     PayloadDbgUnlock(&g_payload_dbg_lock);
 
-    if (!input || !output ||
-        input_size < sizeof(payload_dbg_pte_seal_req) ||
-        output_size < sizeof(payload_dbg_pte_seal_rsp))
+    if (!guest_cr3 || !in_gva || !out_gva ||
+        in_size < sizeof(payload_dbg_packet_header) ||
+        out_size < sizeof(payload_dbg_result_header))
     {
         PayloadDbgLock(&g_payload_dbg_lock);
         ++g_payload_dbg_bad_buffer_count;
@@ -5267,8 +5359,14 @@ extern "C" payload_u64 PayloadAmdDbgDispatch(
     }
 
     payload_dbg_packet_header h = {};
-    PayloadCopyMemory(&h, input, sizeof(h));
-    if (h.magic != PAYLOAD_DBG_MAGIC || h.size < sizeof(payload_dbg_pte_seal_req))
+    if (PayloadDbgCopyFromGuestCr3(guest_cr3, in_gva, &h, sizeof(h)) != sizeof(h))
+    {
+        PayloadDbgLock(&g_payload_dbg_lock);
+        ++g_payload_dbg_bad_buffer_count;
+        PayloadDbgUnlock(&g_payload_dbg_lock);
+        return PAYLOAD_DBG_ERR_BAD_BUFFER;
+    }
+    if (h.magic != PAYLOAD_DBG_MAGIC || h.size < sizeof(payload_dbg_packet_header))
     {
         PayloadDbgLock(&g_payload_dbg_lock);
         ++g_payload_dbg_bad_packet_count;
@@ -5288,16 +5386,81 @@ extern "C" payload_u64 PayloadAmdDbgDispatch(
     if (!h.session && flags_or_session)
         h.session = flags_or_session;
 
-    if (h.subcmd != PAYLOAD_DBG_PTE_SEAL || (subcmd & 0xFFFFFFFFull) != PAYLOAD_DBG_PTE_SEAL)
+    switch (h.subcmd)
+    {
+    case PAYLOAD_DBG_PTE_SEAL:
+    {
+        if (in_size < sizeof(payload_dbg_pte_seal_req) ||
+            out_size < sizeof(payload_dbg_pte_seal_rsp))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        payload_dbg_pte_seal_req req = {};
+        if (PayloadDbgCopyFromGuestCr3(guest_cr3, in_gva, &req, sizeof(req)) != sizeof(req))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        payload_dbg_pte_seal_rsp rsp = {};
+        unsigned int status = PayloadDbgExecutePteSeal(&h, &req, &rsp, false);
+        if (PayloadDbgCopyToGuestCr3(guest_cr3, out_gva, &rsp, sizeof(rsp)) != sizeof(rsp))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        return status;
+    }
+
+    case PAYLOAD_DBG_HOOK_EVENTS_SET:
+    {
+        if (in_size < sizeof(payload_dbg_hook_events_set_req) ||
+            out_size < sizeof(payload_dbg_result_header))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        payload_dbg_hook_events_set_req req = {};
+        if (PayloadDbgCopyFromGuestCr3(guest_cr3, in_gva, &req, sizeof(req)) != sizeof(req))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        _InterlockedExchange(&g_payload_dbg_hook_event_enabled, req.enabled ? 1 : 0);
+        payload_dbg_result_header rsp = {};
+        PayloadDbgFillResult(&rsp, &h, PAYLOAD_DBG_OK, sizeof(rsp));
+        return PayloadDbgCopyToGuestCr3(guest_cr3, out_gva, &rsp, sizeof(rsp)) == sizeof(rsp)
+            ? PAYLOAD_DBG_OK
+            : PAYLOAD_DBG_ERR_BAD_BUFFER;
+    }
+
+    case PAYLOAD_DBG_HOOK_EVENTS_POLL:
+    {
+        if (in_size < sizeof(payload_dbg_event_poll_req) ||
+            out_size < sizeof(payload_dbg_event_poll_rsp))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        payload_dbg_event_poll_req req = {};
+        if (PayloadDbgCopyFromGuestCr3(guest_cr3, in_gva, &req, sizeof(req)) != sizeof(req))
+            return PAYLOAD_DBG_ERR_BAD_BUFFER;
+        unsigned int max_count = req.max_count ? req.max_count : PAYLOAD_DBG_EVENT_POLL_MAX;
+        if (max_count > PAYLOAD_DBG_EVENT_POLL_MAX)
+            max_count = PAYLOAD_DBG_EVENT_POLL_MAX;
+        payload_u64 capacity = (out_size - sizeof(payload_dbg_event_poll_rsp)) / sizeof(payload_dbg_event);
+        if (max_count > capacity)
+            max_count = (unsigned int)capacity;
+
+        payload_u64 next_seq = 0;
+        payload_u64 dropped = 0;
+        unsigned int copied = PayloadDbgEventCopyToGuestExCr3(
+            guest_cr3,
+            req.after_seq,
+            out_gva + sizeof(payload_dbg_event_poll_rsp),
+            max_count,
+            (req.flags & 1u) != 0,
+            true,
+            &next_seq,
+            &dropped);
+
+        payload_dbg_event_poll_rsp rsp = {};
+        PayloadDbgFillResult(&rsp.h, &h, PAYLOAD_DBG_OK, sizeof(rsp));
+        rsp.count = copied;
+        rsp.capacity = PAYLOAD_DBG_EVENT_RING_CAP;
+        rsp.next_seq = next_seq;
+        rsp.dropped = dropped;
+        rsp.h.bytes_written = sizeof(rsp) + (payload_u64)copied * sizeof(payload_dbg_event);
+        return PayloadDbgCopyToGuestCr3(guest_cr3, out_gva, &rsp, sizeof(rsp)) == sizeof(rsp)
+            ? PAYLOAD_DBG_OK
+            : PAYLOAD_DBG_ERR_BAD_BUFFER;
+    }
+
+    default:
         return PAYLOAD_DBG_ERR_NOT_IMPLEMENTED;
-
-    payload_dbg_pte_seal_req req = {};
-    PayloadCopyMemory(&req, input, sizeof(req));
-
-    payload_dbg_pte_seal_rsp rsp = {};
-    unsigned int status = PayloadDbgExecutePteSeal(&h, &req, &rsp, false);
-    PayloadCopyMemory(output, &rsp, sizeof(rsp));
-    return status;
+    }
 }
 
 extern "C" payload_u64 PayloadSetVmExitTarget(payload_u64 target)
@@ -5475,6 +5638,13 @@ extern "C" payload_u64 PayloadSetHvDiag(const void* diag_in, payload_u64 size)
     mapctl_hv_diag next_diag = {};
     PayloadCopyMemory(&next_diag, diag, copy_size);
     next_diag.size = copy_size;
+
+    // 校验后端厂商标志与实际 CPUID(0) 一致，禁止跨平台 flags 污染缓存
+    bool const cpu_is_amd = PayloadIsAmdSvmBackend();
+    bool const diag_has_amd = (next_diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0;
+    bool const diag_has_intel = (next_diag.flags & MAPCTL_HV_DIAG_FLAG_INTEL_VMX) != 0;
+    if ((cpu_is_amd && diag_has_intel) || (!cpu_is_amd && diag_has_amd))
+        return PAYLOAD_RESULT_INVALID_CONTEXT;
 
     if (g_payload_legacy_released)
     {

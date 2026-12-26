@@ -39,7 +39,9 @@ static void PayloadBridgeClearLegacyMmrMtfState()
     PayloadBridgeWriteLegacyMmrMtfState(0, 0, 0);
 }
 
-static payload_u64 PayloadBridgeHandleEptMtf(payload_guest_context* ctx, payload_u64 reason)
+static payload_u64 PayloadBridgeHandleEptMtf(payload_guest_context* ctx,
+                                             payload_u64 reason,
+                                             bool allow_disable_mtf = true)
 {
     UNREFERENCED_PARAMETER(reason);
 
@@ -63,7 +65,9 @@ static payload_u64 PayloadBridgeHandleEptMtf(payload_guest_context* ctx, payload
     g_payload_ept_tramp_last_mtf_restore = restore_entry;
 
     bool ok = PayloadWritePhys64(pte_pa, restore_entry);
-    bool mtf_ok = PayloadEptSetMtf(vcpu_index, false);
+    if (ok)
+        PayloadEptInveptSingleContext();
+    bool mtf_ok = allow_disable_mtf ? PayloadEptSetMtf(vcpu_index, false) : true;
     g_payload_ept_mtf_active[vcpu_index] = 0;
     g_payload_ept_mtf_pte_pa[vcpu_index] = 0;
     g_payload_ept_mtf_restore_entry[vcpu_index] = 0;

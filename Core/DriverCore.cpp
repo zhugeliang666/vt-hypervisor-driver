@@ -79,6 +79,7 @@ typedef struct _GENERIC_MAINTENANCE_WORK_CONTEXT
     KTIMER Timer;
     KDPC Dpc;
     KSPIN_LOCK DpcLock;
+    KEVENT WorkerDoneEvent;
     volatile LONG fStopped;
     volatile LONG fWorkItemQueued;
 } GENERIC_MAINTENANCE_WORK_CONTEXT, *PGENERIC_MAINTENANCE_WORK_CONTEXT;
@@ -1070,14 +1071,16 @@ NO_OBFUS static VOID AceMonitorDpc(IN PKDPC Dpc, IN PVOID Context, IN PVOID Syst
 #endif
 
 /* 通用维护任务分发点：所有任务均运行在 PASSIVE_LEVEL 的系统工作线程。 */
-#if ENABLE_VT_FRAMEWORK && ENABLE_DEBUG_SHELLCODE_IMAGE && VT_DEBUG_NOTEPAD_NPT_TEST
+#if ENABLE_VT_FRAMEWORK
 NO_OBFUS static VOID RunGenericMaintenanceTasks(PGENERIC_MAINTENANCE_WORK_CONTEXT pCtx)
 {
     if (!pCtx || InterlockedCompareExchange(&pCtx->fStopped, 0, 0) != 0)
         return;
 
-    /* NPT RuntimeSlot 状态轮询与其他低频维护任务统一在此串行执行。 */
+    /* NPT RuntimeSlot 状态轮询（仅调试测试宏开启）与生产 VMCALL Hook 事件轮询统一串行执行。 */
+#if ENABLE_DEBUG_SHELLCODE_IMAGE && VT_DEBUG_NOTEPAD_NPT_TEST
     VtEngine::PollNotepadShellcodeState();
+#endif
     VtEngine::PollVmcallHookEvents();
 }
 
@@ -1091,6 +1094,8 @@ NO_OBFUS static VOID GenericMaintenanceWorkerRoutine(IN PVOID Parameter)
         RunGenericMaintenanceTasks(pCtx);
 
     InterlockedExchange(&pCtx->fWorkItemQueued, 0);
+    if (pCtx->UserVar && pCtx->UserVar->Func.KeSetEvent)
+        pCtx->UserVar->Func.KeSetEvent(&pCtx->WorkerDoneEvent, IO_NO_INCREMENT, FALSE);
 }
 
 NO_OBFUS static VOID GenericMaintenanceDpc(IN PKDPC Dpc, IN PVOID Context, IN PVOID SystemArg1, IN PVOID SystemArg2)
@@ -1113,9 +1118,15 @@ NO_OBFUS static VOID GenericMaintenanceDpc(IN PKDPC Dpc, IN PVOID Context, IN PV
     if (InterlockedCompareExchange(&pCtx->fWorkItemQueued, 1, 0) == 0)
     {
         if (pCtx->UserVar && pCtx->UserVar->Func.ExQueueWorkItem)
+        {
+            if (pCtx->UserVar->Func.KeClearEvent)
+                pCtx->UserVar->Func.KeClearEvent(&pCtx->WorkerDoneEvent);
             pCtx->UserVar->Func.ExQueueWorkItem(&pCtx->WorkItem, DelayedWorkQueue);
+        }
         else
+        {
             InterlockedExchange(&pCtx->fWorkItemQueued, 0);
+        }
     }
     KeReleaseSpinLock(&pCtx->DpcLock, oldIrql);
 }
@@ -1124,7 +1135,7 @@ static NTSTATUS StartGenericMaintenanceWorker(_In_ PKLDR_DATA_TABLE_ENTRY pModul
                                                _In_ PMACHENIKE_KERNEL_INTERFACE UserVar)
 {
     if (!pModuleListAnchor || !UserVar || !UserVar->Func.ExQueueWorkItem || !UserVar->Func.KeInitializeDpc ||
-        !UserVar->Func.KeInitializeTimerEx || !UserVar->Func.KeSetTimerEx)
+        !UserVar->Func.KeInitializeTimerEx || !UserVar->Func.KeSetTimerEx || !UserVar->Func.KeInitializeEvent)
     {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1138,6 +1149,7 @@ static NTSTATUS StartGenericMaintenanceWorker(_In_ PKLDR_DATA_TABLE_ENTRY pModul
     InterlockedExchange(&pCtx->fStopped, 0);
     InterlockedExchange(&pCtx->fWorkItemQueued, 0);
     KeInitializeSpinLock(&pCtx->DpcLock);
+    UserVar->Func.KeInitializeEvent(&pCtx->WorkerDoneEvent, NotificationEvent, TRUE);
     ExInitializeWorkItem(&pCtx->WorkItem, GenericMaintenanceWorkerRoutine, pCtx);
     UserVar->Func.KeInitializeDpc(&pCtx->Dpc, GenericMaintenanceDpc, pCtx);
     UserVar->Func.KeInitializeTimerEx(&pCtx->Timer, SynchronizationTimer);
@@ -1153,6 +1165,8 @@ static NTSTATUS StartGenericMaintenanceWorker(_In_ PKLDR_DATA_TABLE_ENTRY pModul
     /* 立即执行一次 PASSIVE_LEVEL 轮询，避免首次结果依赖定时器/DPC时序。 */
     if (InterlockedCompareExchange(&pCtx->fWorkItemQueued, 1, 0) == 0)
     {
+        if (UserVar->Func.KeClearEvent)
+            UserVar->Func.KeClearEvent(&pCtx->WorkerDoneEvent);
         UserVar->Func.ExQueueWorkItem(&pCtx->WorkItem, DelayedWorkQueue);
         DBG("[*] GenericMaintenanceWorker: initial work item queued");
     }
@@ -1171,17 +1185,23 @@ static VOID StopGenericMaintenanceWorker(_In_ PMACHENIKE_KERNEL_INTERFACE UserVa
     if (UserVar && UserVar->Func.KeCancelTimer)
         UserVar->Func.KeCancelTimer(&pCtx->Timer);
 
-    /* 与正在执行或即将进入的 DPC 建立屏障，避免停止后仍投递新的工作项。 */
+    /* 与正在执行或即将进入的 DPC 建立屏障并彻底排空全核已入队 DPC，杜绝停止后新投递工作项。 */
     KIRQL oldIrql;
     KeAcquireSpinLock(&pCtx->DpcLock, &oldIrql);
     KeReleaseSpinLock(&pCtx->DpcLock, oldIrql);
 
-    if (UserVar && UserVar->Func.KeDelayExecutionThread)
+    if (UserVar && UserVar->Func.KeFlushQueuedDpcs)
+        UserVar->Func.KeFlushQueuedDpcs();
+
+    /* 无超时等待系统工作项执行完末行 KeSetEvent，彻底根除卸载尾声 UAF (0x50/0xD1)。 */
+    if (UserVar && UserVar->Func.KeWaitForSingleObject)
     {
-        for (ULONG waitIdx = 0; waitIdx < 200; ++waitIdx)
+        UserVar->Func.KeWaitForSingleObject(&pCtx->WorkerDoneEvent, Executive, KernelMode, FALSE, NULL);
+    }
+    else if (UserVar && UserVar->Func.KeDelayExecutionThread)
+    {
+        while (InterlockedCompareExchange(&pCtx->fWorkItemQueued, 0, 0) != 0)
         {
-            if (InterlockedCompareExchange(&pCtx->fWorkItemQueued, 0, 0) == 0)
-                break;
             LARGE_INTEGER interval;
             interval.QuadPart = -100000LL;
             UserVar->Func.KeDelayExecutionThread(KernelMode, FALSE, &interval);
@@ -1236,9 +1256,11 @@ static VOID StartBackgroundEngines(PKLDR_DATA_TABLE_ENTRY pModuleListAnchor, MAC
     DBG("[*] SecurityMonitor: Dedicated background scan engine disabled by ENABLE_SECURITY_MONITOR=0");
 #endif
 
-#if ENABLE_VT_FRAMEWORK && ENABLE_DEBUG_SHELLCODE_IMAGE && VT_DEBUG_NOTEPAD_NPT_TEST
+#if ENABLE_VT_FRAMEWORK
+#if ENABLE_DEBUG_SHELLCODE_IMAGE && VT_DEBUG_NOTEPAD_NPT_TEST
     /* 仅由独立宏显式开启；测试将内嵌 Shellcode 映射到 notepad.exe 并安装直接入口 Hook。 */
     VtEngine::RunNotepadNptTest(UserVar);
+#endif
     NTSTATUS maintenanceStatus = StartGenericMaintenanceWorker(pModuleListAnchor, UserVar);
     if (!NT_SUCCESS(maintenanceStatus) && maintenanceStatus != STATUS_ALREADY_REGISTERED)
     {
@@ -2168,6 +2190,9 @@ NTSTATUS MachenikeUserVarInit(IN PKLDR_DATA_TABLE_ENTRY DriverSection, OUT MACHE
         str_ZwQueryValueKey,
         str_ZwSetValueKey,
         str_KeSetPriorityThread,
+        str_KeExpandKernelStackAndCalloutEx,
+        str_KeIpiGenericCall,
+        str_KeFlushQueuedDpcs,
     };
     MACHENIKE_PFN pfnTable = {};
     MACHENIKE_KERNEL_INTERFACE *UserVar = NULL;
@@ -2411,17 +2436,34 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
         ApiMonitor::Init(UserVar, g_pPersistentModuleListAnchor);
         EtwMonitor::SetUserVar(UserVar);
         EtwMonitor::Init();
-        BOOLEAN bIsManualMap = (MK_ENABLE_MANUAL_MAP != 0);
+        BOOLEAN bIsManualMap = FALSE;
+        BOOLEAN bIsRealRegistryPath = FALSE;
         __try
         {
             const PDRV_BOOT_CONFIG pProbeCfg = (PDRV_BOOT_CONFIG)pRegistryPath;
-            if (pProbeCfg && (UserVar && UserVar->Func.MmIsAddressValid ? UserVar->Func.MmIsAddressValid(pProbeCfg) : TRUE) && pProbeCfg->Magic == DRV_BOOT_CONFIG_MAGIC)
+            if (pProbeCfg && (UserVar && UserVar->Func.MmIsAddressValid ? UserVar->Func.MmIsAddressValid(pProbeCfg) : TRUE))
             {
-                bIsManualMap = TRUE;
+                if (pProbeCfg->Magic == DRV_BOOT_CONFIG_MAGIC)
+                {
+                    bIsManualMap = TRUE;
+                }
+                else if (pRegistryPath->Length > 0 &&
+                         pRegistryPath->Length <= pRegistryPath->MaximumLength &&
+                         pRegistryPath->Buffer != NULL &&
+                         (UserVar && UserVar->Func.MmIsAddressValid ? UserVar->Func.MmIsAddressValid(pRegistryPath->Buffer) : TRUE) &&
+                         pRegistryPath->Buffer[0] == L'\\')
+                {
+                    bIsRealRegistryPath = TRUE;
+                    bIsManualMap = FALSE;
+                }
             }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
+        }
+        if (!bIsManualMap && !bIsRealRegistryPath)
+        {
+            bIsManualMap = (MK_ENABLE_MANUAL_MAP != 0);
         }
         InterlockedExchange(&s_ManualMapMode, bIsManualMap ? 1 : 0);
         InterlockedExchange(&s_DeviceActivated, 0);
@@ -2474,6 +2516,9 @@ NTSTATUS DriverCore::Initialize(PDRIVER_OBJECT pDriverObj, PUNICODE_STRING pRegi
             {
                 DBG("[-] ManualMap: MkRpc_Init failed with status 0x%08X", status);
                 ExceptionReporter::Report("DriverEntry_ManualMap", status, "MkRpc_Init failed");
+#if ENABLE_VT_FRAMEWORK
+                VtEngine::Cleanup(UserVar);
+#endif
                 return status;
             }
             TransportManager::Init(UserVar);

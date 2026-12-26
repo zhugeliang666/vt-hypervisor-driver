@@ -34,12 +34,27 @@ extern "C" unsigned __int64 PayloadAmdControlDispatch(
 	unsigned __int64 arg3,
 	unsigned __int64 arg4);
 extern "C" unsigned __int64 PayloadAmdDbgDispatch(
+	unsigned __int64 guest_cr3,
 	unsigned __int64 subcmd,
-	const void* input,
-	unsigned __int64 input_size,
-	void* output,
-	unsigned __int64 output_size,
+	unsigned __int64 in_gva,
+	unsigned __int64 in_size,
+	unsigned __int64 out_gva,
+	unsigned __int64 out_size,
 	unsigned __int64 flags_or_session);
+extern "C" void PayloadAmdPushHookEvent(
+	unsigned __int64 cpu_idx,
+	unsigned __int64 watch_id,
+	unsigned __int64 cr3,
+	unsigned __int64 rip,
+	unsigned __int64 rsp,
+	unsigned __int64 target_va,
+	unsigned __int64 tramp_va,
+	unsigned __int64 target_resume,
+	unsigned __int64 rax,
+	unsigned __int64 rcx,
+	unsigned __int64 rdx,
+	unsigned __int64 r8,
+	unsigned __int64 r9);
 #endif
 
 extern "C" uint8_t __ImageBase;
@@ -92,28 +107,37 @@ static vmexit_storm_tracker g_vmexit_storm[64] = {};
 	u64 const sys_cr3    = (hv::g_ghv && hv::g_ghv->system_cr3.flags) ? hv::g_ghv->system_cr3.flags : cpu->svm.original_cr3;
 	u64 guest_krsp       = v->rsp;
 
-	svm_prepare_stop_c(cpu, nullptr);
-
-	if (kpcr >= 0xFFFF800000000000ULL) {
-		__writemsr(amd64_gs_base, kpcr);
-		__writemsr(amd64_kernel_gs_base, kgs);
-		if (guest_krsp < 0xFFFF800000000000ULL) {
-			auto const tss_base = *reinterpret_cast<u64 const*>(kpcr + 0x08);
-			if (tss_base >= 0xFFFF800000000000ULL) {
-				auto const rsp0 = *reinterpret_cast<u64 const*>(tss_base + 4);
-				if (rsp0 >= 0xFFFF800000000000ULL)
-					guest_krsp = rsp0;
+	// 在仍处于 host_cr3 时通过安全页表遍历解析 guest_krsp，禁止裸解引用 Guest 内核虚拟地址
+	if (guest_krsp < 0xFFFF800000000000ULL && kpcr >= 0xFFFF800000000000ULL && sys_cr3 != 0) {
+		cr3 sys_cr3_val = {};
+		sys_cr3_val.flags = sys_cr3;
+		u64 tss_base = 0;
+		if (hv::read_guest_virtual_memory(sys_cr3_val, reinterpret_cast<void*>(kpcr + 0x08), &tss_base, sizeof(tss_base)) == sizeof(tss_base) &&
+			tss_base >= 0xFFFF800000000000ULL) {
+			u64 rsp0 = 0;
+			if (hv::read_guest_virtual_memory(sys_cr3_val, reinterpret_cast<void*>(tss_base + 4), &rsp0, sizeof(rsp0)) == sizeof(rsp0) &&
+				rsp0 >= 0xFFFF800000000000ULL) {
+				guest_krsp = rsp0;
 			}
 		}
 	}
 	if (guest_krsp < 0xFFFF800000000000ULL)
 		guest_krsp = reinterpret_cast<u64>(cpu->host_stack) + hv::host_stack_size - 0x100;
 
-	__writemsr(amd64_hsave_pa, orig_hsave);
-	__writemsr(amd64_efer, guest_efer);
+	svm_prepare_stop_c(cpu, nullptr);
+
+	if (kpcr >= 0xFFFF800000000000ULL) {
+		__writemsr(amd64_gs_base, kpcr);
+		__writemsr(amd64_kernel_gs_base, kgs);
+	}
+
+	// 严格遵循 svm_prepare_stop_c 硬件安全关闭序：先切 CR3，再在 EFER.SVME==1 时 STGI，最后恢复 HSAVE 与 EFER
 	if (sys_cr3)
 		__writecr3(sys_cr3);
-	svm_stgi_asm();
+	if ((__readmsr(amd64_efer) & amd64_efer_svme_bit) != 0)
+		svm_stgi_asm();
+	__writemsr(amd64_hsave_pa, orig_hsave);
+	__writemsr(amd64_efer, guest_efer);
 	__writecr8(0);
 	hv_bugcheck_on_stack_asm(
 		guest_krsp,
@@ -178,6 +202,7 @@ extern "C" void svm_prepare_stop_c(hv::vcpu* const cpu, hv::guest_context* const
 	cpu->svm.launched = false;
 	cpu->svm.should_stop = false;
 	cpu->stop_virtualization = false;
+	cpu->cpu_virtualized = false;
 
 	if (ctx) {
 		__writecr3(guest_cr3);
@@ -504,7 +529,8 @@ void deactivate_npt_exec_root(vmcb* const v, hv::vcpu* const cpu) {
 	deactivate_npt_exec_view(npt);
 	v->n_cr3 = cpu->svm.npt_pml4_pa;
 	v->guest_asid = cpu->svm.asid;
-	v->tlb_control = flush_tlb ? 1 : 0;
+	if (flush_tlb)
+		v->tlb_control = 1;
 	mark_vmcb_npt_asid_dirty(v);
 	npt.exec_view.tlb_flush_required = false;
 }
@@ -519,9 +545,8 @@ bool activate_npt_exec_root(vmcb* const v, hv::vcpu* const cpu, npt_hook_node co
 	auto& npt = *cpu->svm.npt;
 	v->n_cr3 = npt_exec_root_pa(npt);
 	v->guest_asid = cpu->svm.exec_asid ? cpu->svm.exec_asid : cpu->svm.asid;
-	v->tlb_control = cpu->svm.exec_asid
-		? (npt.exec_view.tlb_flush_required ? 1 : 0)
-		: 1;
+	if (!cpu->svm.exec_asid || npt.exec_view.tlb_flush_required)
+		v->tlb_control = 1;
 	mark_vmcb_npt_asid_dirty(v);
 	return true;
 }
@@ -991,6 +1016,10 @@ void drain_pending_npt_installs(vmcb* const v, hv::vcpu* const cpu) {
 
 	deactivate_npt_exec_root(v, cpu);
 
+	// 先原子清本核待排空位再扫描队列，杜绝 Lost Wakeup。
+	_InterlockedAnd64(reinterpret_cast<volatile LONG64*>(&hv::g_ghv->pending_ept_install_bitmap),
+		static_cast<LONG64>(~my_bit));
+
 	u32 const vc = hv::g_ghv->vcpu_count;
 	u64 const full_mask = (vc >= 64) ? ~0ull : ((1ull << vc) - 1);
 	bool installed_any = false;
@@ -1015,17 +1044,20 @@ void drain_pending_npt_installs(vmcb* const v, hv::vcpu* const cpu) {
 		}
 	}
 
-	_InterlockedAnd64(reinterpret_cast<volatile LONG64*>(&hv::g_ghv->pending_ept_install_bitmap),
-		static_cast<LONG64>(~my_bit));
-
 	if (installed_any) {
 		v->tlb_control = 1;
 		mark_vmcb_dirty(v);
 	}
 }
 
+static u64 resolve_effective_eh_cr3(PEPROCESS const process, u64 const va) {
+	if (va >= 0xffff800000000000ull && hv::g_ghv->system_cr3.flags)
+		return hv::g_ghv->system_cr3.flags & ~0xfffull;
+	return resolve_process_cr3(process);
+}
+
 hv::eh::ept_hook_entry* amd_find_eh_entry(PEPROCESS const process, u64 const va_page) {
-	auto const process_cr3 = resolve_process_cr3(process);
+	auto const process_cr3 = resolve_effective_eh_cr3(process, va_page);
 	auto& t = hv::g_ghv->ept_hook_table;
 	t.lock.acquire();
 	auto entry = hv::eh::find_entry_locked(process_cr3, va_page);
@@ -1104,7 +1136,7 @@ bool enqueue_raw_npt_hook_all(hv::vcpu* const cpu,
 	pending_raw_npt_hook* slot = nullptr;
 	for (u32 i = 0; i < pending_raw_npt_hook_capacity; ++i) {
 		auto& e = g_pending_raw_npt_hooks[i];
-		if (e.allocated &&
+		if (InterlockedCompareExchange(&e.allocated, 0, 0) == 2 &&
 			e.orig_pfn == orig_pfn &&
 			e.exec_pfn == exec_pfn &&
 			e.view_mode == view_mode) {
@@ -1116,11 +1148,13 @@ bool enqueue_raw_npt_hook_all(hv::vcpu* const cpu,
 	if (!slot) {
 		for (u32 i = 0; i < pending_raw_npt_hook_capacity; ++i) {
 			auto& e = g_pending_raw_npt_hooks[i];
+			// 3 态发布协议：0=free -> 1=init -> 填字段 -> 2=ready，防止他核读到半初始化槽位
 			if (_InterlockedCompareExchange(&e.allocated, 1, 0) == 0) {
 				e.orig_pfn = orig_pfn;
 				e.exec_pfn = exec_pfn;
 				e.view_mode = view_mode;
-				e.installed_bitmap = 0;
+				e.installed_bitmap = installed_self ? static_cast<LONG64>(self_bit) : 0;
+				_InterlockedExchange(&e.allocated, 2);
 				slot = &e;
 				break;
 			}
@@ -1144,8 +1178,8 @@ bool enqueue_raw_npt_hook_all(hv::vcpu* const cpu,
 void cancel_pending_raw_npt_hook(u64 const orig_pfn) {
 	for (u32 i = 0; i < pending_raw_npt_hook_capacity; ++i) {
 		auto& e = g_pending_raw_npt_hooks[i];
-		if (e.allocated && e.orig_pfn == orig_pfn)
-			_InterlockedExchange(&e.allocated, 0);
+		if (InterlockedCompareExchange(&e.allocated, 0, 0) == 2 && e.orig_pfn == orig_pfn)
+			_InterlockedCompareExchange(&e.allocated, 0, 2);
 	}
 }
 
@@ -1175,7 +1209,7 @@ bool enqueue_raw_npt_remove_all(hv::vcpu* const cpu, u64 const orig_pfn) {
 	pending_raw_npt_remove* slot = nullptr;
 	for (u32 i = 0; i < pending_raw_npt_hook_capacity; ++i) {
 		auto& e = g_pending_raw_npt_removes[i];
-		if (e.allocated && e.orig_pfn == orig_pfn) {
+		if (InterlockedCompareExchange(&e.allocated, 0, 0) == 2 && e.orig_pfn == orig_pfn) {
 			slot = &e;
 			break;
 		}
@@ -1186,7 +1220,8 @@ bool enqueue_raw_npt_remove_all(hv::vcpu* const cpu, u64 const orig_pfn) {
 			auto& e = g_pending_raw_npt_removes[i];
 			if (_InterlockedCompareExchange(&e.allocated, 1, 0) == 0) {
 				e.orig_pfn = orig_pfn;
-				e.removed_bitmap = 0;
+				e.removed_bitmap = removed_self ? static_cast<LONG64>(self_bit) : 0;
+				_InterlockedExchange(&e.allocated, 2);
 				slot = &e;
 				break;
 			}
@@ -1226,11 +1261,14 @@ void drain_pending_raw_npt_hooks(vmcb* const v, hv::vcpu* const cpu) {
 
 	deactivate_npt_exec_root(v, cpu);
 
+	// 先原子清本核位再扫描队列，避免 Lost Wakeup
+	_InterlockedAnd64(&g_pending_raw_npt_bitmap, static_cast<LONG64>(~self_bit));
+
 	auto const full_mask = active_vcpu_mask();
 	bool installed_any = false;
 	for (u32 i = 0; i < pending_raw_npt_hook_capacity; ++i) {
 		auto& e = g_pending_raw_npt_hooks[i];
-		if (!e.allocated)
+		if (InterlockedCompareExchange(&e.allocated, 0, 0) != 2)
 			continue;
 
 		if (install_raw_npt_hook_self(cpu, e.orig_pfn, e.exec_pfn, e.view_mode)) {
@@ -1239,11 +1277,9 @@ void drain_pending_raw_npt_hooks(vmcb* const v, hv::vcpu* const cpu) {
 				_InterlockedOr64(&e.installed_bitmap, static_cast<LONG64>(self_bit)));
 			auto const after = before | self_bit;
 			if ((after & full_mask) == full_mask)
-				_InterlockedExchange(&e.allocated, 0);
+				_InterlockedCompareExchange(&e.allocated, 0, 2);
 		}
 	}
-
-	_InterlockedAnd64(&g_pending_raw_npt_bitmap, static_cast<LONG64>(~self_bit));
 
 	if (installed_any) {
 		v->tlb_control = 1;
@@ -1270,11 +1306,14 @@ void drain_pending_raw_npt_removes(vmcb* const v, hv::vcpu* const cpu) {
 
 	deactivate_npt_exec_root(v, cpu);
 
+	// 先原子清本核位再扫描队列，避免 Lost Wakeup
+	_InterlockedAnd64(&g_pending_raw_npt_remove_bitmap, static_cast<LONG64>(~self_bit));
+
 	auto const full_mask = active_vcpu_mask();
 	bool removed_any = false;
 	for (u32 i = 0; i < pending_raw_npt_hook_capacity; ++i) {
 		auto& e = g_pending_raw_npt_removes[i];
-		if (!e.allocated)
+		if (InterlockedCompareExchange(&e.allocated, 0, 0) != 2)
 			continue;
 
 		if (remove_raw_npt_hook_self(cpu, e.orig_pfn)) {
@@ -1283,11 +1322,9 @@ void drain_pending_raw_npt_removes(vmcb* const v, hv::vcpu* const cpu) {
 				_InterlockedOr64(&e.removed_bitmap, static_cast<LONG64>(self_bit)));
 			auto const after = before | self_bit;
 			if ((after & full_mask) == full_mask)
-				_InterlockedExchange(&e.allocated, 0);
+				_InterlockedCompareExchange(&e.allocated, 0, 2);
 		}
 	}
-
-	_InterlockedAnd64(&g_pending_raw_npt_remove_bitmap, static_cast<LONG64>(~self_bit));
 
 	if (removed_any) {
 		v->tlb_control = 1;
@@ -1738,6 +1775,25 @@ bool amd_vh_dispatch(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 			continue;
 
 		_InterlockedIncrement64(reinterpret_cast<volatile LONG64*>(&hv::g_ghv->dwm_hit_count));
+
+#ifdef YVT_RESIDENT_PAYLOAD_COPY
+		if (slot.data.type) {
+			PayloadAmdPushHookEvent(
+				vcpu_index(cpu),
+				slot.data.type,
+				v->cr3,
+				rip,
+				v->rsp,
+				reinterpret_cast<u64>(slot.data.address),
+				slot.trampoline_va,
+				slot.target_resume,
+				ctx->rax,
+				ctx->rcx,
+				ctx->rdx,
+				ctx->r8,
+				ctx->r9);
+		}
+#endif
 
 		switch (slot.data.dispatch_mode) {
 		case VMCALL_DISPATCH_RETABS:
@@ -2545,6 +2601,9 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 		auto const new_rsp = ctx->rcx;
 		if (new_rsp) {
 			cpu->svm.host_rsp_next = new_rsp;
+			auto const high = (new_rsp + 16ull) & ~0xFull;
+			cpu->active_host_stack_high = high;
+			cpu->active_host_stack_low = (high > hv::host_stack_size) ? (high - hv::host_stack_size) : 0;
 			ctx->rax = old_rsp;
 		} else {
 			ctx->rax = 0;
@@ -2578,10 +2637,12 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 		break;
 	case hv::hypercall_get_info: {
 		ctx->rax = 0;
-		auto const out = static_cast<u64*>(guest_va_to_host(v, reinterpret_cast<void*>(ctx->rcx)));
-		if (out) {
-			*out = hv::g_ghv->g_cr3_map.realCr3.flags;
-			ctx->rax = sizeof(u64);
+		if (ctx->rcx) {
+			cr3 gcr3 = {};
+			gcr3.flags = v->cr3;
+			u64 const val = hv::g_ghv->g_cr3_map.realCr3.flags;
+			if (hv::write_guest_virtual_memory(gcr3, reinterpret_cast<void*>(ctx->rcx), &val, sizeof(val)) == sizeof(val))
+				ctx->rax = sizeof(u64);
 		}
 		break;
 	}
@@ -2592,11 +2653,12 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 		break;
 	case hv::hypercall_get_gamevt_image_base: {
 		ctx->rax = 0;
-		auto const out = static_cast<u64*>(guest_va_to_host(v, reinterpret_cast<void*>(ctx->rcx)));
-		if (out) {
-			out[0] = hv::gamevt_image_base;
-			out[1] = hv::gamevt_driver_unload;
-			ctx->rax = 2 * sizeof(u64);
+		if (ctx->rcx) {
+			cr3 gcr3 = {};
+			gcr3.flags = v->cr3;
+			u64 const out_pair[2] = { hv::gamevt_image_base, hv::gamevt_driver_unload };
+			if (hv::write_guest_virtual_memory(gcr3, reinterpret_cast<void*>(ctx->rcx), out_pair, sizeof(out_pair)) == sizeof(out_pair))
+				ctx->rax = sizeof(out_pair);
 		}
 		break;
 	}
@@ -2625,7 +2687,7 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 			record.handle_vm_exit_ptr = reinterpret_cast<u64>(svm_handle_vmexit_c);
 			record.image_base = hv::gamevt_image_base;
 			record.driver_unload = hv::gamevt_driver_unload;
-			record.flags = 2; // AMD SVM backend
+			record.flags = MAPCTL_HV_DIAG_FLAG_AMD_SVM;
 			record.vcpu_off_svm_resident_loop =
 				offsetof(hv::vcpu, svm) + offsetof(hv::svm_vcpu_state, resident_loop);
 			record.vcpu_off_svm_resident_ack =
@@ -2856,8 +2918,13 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 		deactivate_npt_exec_root(v, cpu);
 		auto const process = reinterpret_cast<PEPROCESS>(ctx->rcx);
 		auto const va_page = page_align(ctx->rdx);
-		auto const cpu_bit = 1ull << vcpu_index(cpu);
-		auto const process_cr3 = resolve_process_cr3(process);
+		auto const self_idx = vcpu_index(cpu);
+		if (self_idx >= 64) {
+			ctx->rax = 0;
+			break;
+		}
+		auto const cpu_bit = 1ull << self_idx;
+		auto const process_cr3 = resolve_effective_eh_cr3(process, va_page);
 		auto& t = hv::g_ghv->ept_hook_table;
 		t.lock.acquire();
 		auto const entry = hv::eh::find_entry_locked(process_cr3, va_page);
@@ -2904,7 +2971,7 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 		u8 buf[0x1000];
 		if (size > sizeof(buf))
 			size = sizeof(buf);
-		auto const process_cr3 = resolve_process_cr3(process);
+		auto const process_cr3 = resolve_effective_eh_cr3(process, dst_va);
 		if (!process_cr3 ||
 			hv::read_guest_virtual_memory(hv::g_ghv->system_cr3,
 				reinterpret_cast<void*>(src_va),
@@ -3023,6 +3090,47 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 		break;
 	}
 	case hv::hypercall_prepare_self_hide_commit: {
+		if (Util::Pools.ActiveListHead.Flink) {
+			auto temp = Util::Pools.ActiveListHead.Flink;
+			u32 steps = 0;
+			while (temp && temp != &Util::Pools.ActiveListHead && steps < 4096) {
+				++steps;
+				auto entry = CONTAINING_RECORD(temp, Util::POOL_ENTRY, ListEntry);
+				u64 const block_base = reinterpret_cast<u64>(entry->VritualAddress);
+				u64 const block_end = block_base + entry->NumberOfBytes;
+				{
+					auto const pidx = hv::g_ghv->prot_range_count;
+					if (pidx < hv::hypervisor::prot_range_capacity) {
+						hv::g_ghv->prot_ranges[pidx].base = block_base;
+						hv::g_ghv->prot_ranges[pidx].end = block_end;
+						hv::g_ghv->prot_range_count = pidx + 1;
+					}
+				}
+				for (u64 va = block_base; va < block_end; va += 0x1000ull) {
+					auto const gpa = hv::gva2gpa(hv::g_ghv->system_cr3, reinterpret_cast<void*>(va));
+					if (!gpa)
+						continue;
+					auto const idx = static_cast<u32>(_InterlockedIncrement(
+						reinterpret_cast<volatile LONG*>(&hv::g_ghv->pending_hide_count)) - 1);
+					if (idx < hv::hypervisor::pending_hide_capacity) {
+						hv::g_ghv->pending_hide_pfns[idx] = gpa >> 12;
+					} else {
+						hv::g_ghv->pending_hide_count = hv::hypervisor::pending_hide_capacity;
+						break;
+					}
+				}
+				temp = temp->Flink;
+			}
+		}
+		if (g_yvt.vtInfo.imageBase && g_yvt.vtInfo.imageSize) {
+			auto const pidx = hv::g_ghv->prot_range_count;
+			if (pidx < hv::hypervisor::prot_range_capacity) {
+				hv::g_ghv->prot_ranges[pidx].base = static_cast<u64>(g_yvt.vtInfo.imageBase);
+				hv::g_ghv->prot_ranges[pidx].end = static_cast<u64>(g_yvt.vtInfo.imageBase) +
+					static_cast<u64>(g_yvt.vtInfo.imageSize);
+				hv::g_ghv->prot_range_count = pidx + 1;
+			}
+		}
 		u64 const delay_us = ctx->rcx ? ctx->rcx : 100;
 		u64 const tsc_hz = 3'000'000'000ULL;
 		hv::g_ghv->pending_hide_tsc_threshold = __rdtsc() + (tsc_hz * delay_us) / 1'000'000ULL;
@@ -3147,15 +3255,27 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 	}
 	case hv::hypercall_get_hide_diag: {
 		ctx->rax = 0;
-		auto const out = static_cast<u64*>(guest_va_to_host(v, reinterpret_cast<void*>(ctx->rcx)));
-		if (out) {
-			out[0] = hv::g_ghv->diag_hide_enter;
-			out[1] = hv::g_ghv->diag_hide_pte_total;
-			out[2] = hv::g_ghv->diag_hide_pte_null;
-			out[3] = hv::g_ghv->diag_hide_done_bitmap;
-			out[4] = 0;
-			out[5] = npt_free_pt_count;
-			ctx->rax = 6 * sizeof(u64);
+		if (ctx->rcx) {
+			u64 max_used = 0;
+			if (hv::g_ghv->vcpus) {
+				for (u32 i = 0; i < hv::g_ghv->vcpu_count; ++i) {
+					auto const* n = hv::g_ghv->vcpus[i].svm.npt;
+					if (n && n->num_used_free_pts > max_used)
+						max_used = n->num_used_free_pts;
+				}
+			}
+			cr3 gcr3 = {};
+			gcr3.flags = v->cr3;
+			u64 const out_diag[6] = {
+				hv::g_ghv->diag_hide_enter,
+				hv::g_ghv->diag_hide_pte_total,
+				hv::g_ghv->diag_hide_pte_null,
+				hv::g_ghv->diag_hide_done_bitmap,
+				max_used,
+				npt_free_pt_count
+			};
+			if (hv::write_guest_virtual_memory(gcr3, reinterpret_cast<void*>(ctx->rcx), out_diag, sizeof(out_diag)) == sizeof(out_diag))
+				ctx->rax = sizeof(out_diag);
 		}
 		break;
 	}
@@ -3417,36 +3537,16 @@ void emulate_vmmcall(vmcb* const v, hv::vcpu* const cpu, hv::guest_context* cons
 	#ifdef YVT_RESIDENT_PAYLOAD_COPY
 	{
 		static constexpr u64 amd_dbg_pte_seal = 0x2005;
-		static constexpr u64 amd_dbg_scratch_size = 0x100;
-		static constexpr u64 amd_dbg_err_bad_buffer = 5;
-		static constexpr u64 amd_dbg_err_not_implemented = 6;
-
-		if (ctx->rcx != amd_dbg_pte_seal) {
-			ctx->rax = amd_dbg_err_not_implemented;
-			break;
-		}
-		if (!ctx->rdx || !ctx->r9 || !ctx->r8 || !ctx->r10 ||
-			ctx->r8 > amd_dbg_scratch_size || ctx->r10 > amd_dbg_scratch_size) {
-			ctx->rax = amd_dbg_err_bad_buffer;
-			break;
-		}
-
-		alignas(16) u8 input[amd_dbg_scratch_size] = {};
-		alignas(16) u8 output[amd_dbg_scratch_size] = {};
-		if (!copy_from_guest(v, ctx->rdx, input, ctx->r8)) {
-			inject_page_fault(v, ctx, ctx->rdx, false);
-			return;
-		}
-
 		ctx->rax = PayloadAmdDbgDispatch(
-			ctx->rcx, input, ctx->r8, output, ctx->r10, ctx->r11);
-		if (!copy_to_guest(v, ctx->r9, output, ctx->r10)) {
-			inject_page_fault(v, ctx, ctx->r9, true);
-			return;
-		}
+			v->cr3,
+			ctx->rcx,
+			ctx->rdx,
+			ctx->r8,
+			ctx->r9,
+			ctx->r10,
+			ctx->r11);
 
-		const bool amd_dbg_tlb_flush = (ctx->rax == 0);
-		if (amd_dbg_tlb_flush) {
+		if (ctx->rax == 0 && (ctx->rcx & 0xFFFFFFFFull) == amd_dbg_pte_seal) {
 			v->tlb_control = 1;
 			mark_vmcb_dirty(v);
 		}
@@ -3725,10 +3825,10 @@ void drain_pending_npt_flush(vmcb* const v, hv::vcpu* const cpu) {
 	if ((hv::g_ghv->pending_ept_invept_bitmap & my_bit) == 0)
 		return;
 
-	v->tlb_control = 1;
-	mark_vmcb_dirty(v);
 	_InterlockedAnd64(reinterpret_cast<volatile LONG64*>(&hv::g_ghv->pending_ept_invept_bitmap),
 		static_cast<LONG64>(~my_bit));
+	v->tlb_control = 1;
+	mark_vmcb_dirty(v);
 }
 
 void emulate_rdtscp(vmcb* const v, hv::guest_context* const ctx) {
@@ -3799,10 +3899,13 @@ bool handle_vmexit(hv::vcpu* const cpu, hv::guest_context* const ctx) {
 	clear_event(v);
 
 	if (g_hv_panic_dump_claimed != 0) {
-		cpu->svm.should_stop = true;
-		cpu->stop_virtualization = true;
-		v->rflags |= (1ull << 9);
-		return true;
+		// 主核正在执行 KeBugCheckEx 转储：从核在 Host 态关中断安全停等，
+		// 严禁走 svm_vmrun_stop 向可能处于 Ring 3 的 Guest 栈写入 iretq 帧。
+		_disable();
+		for (;;) {
+			__halt();
+			_mm_pause();
+		}
 	}
 
 	if (hv::g_ghv && hv::g_ghv->vcpus) {
@@ -3813,10 +3916,11 @@ bool handle_vmexit(hv::vcpu* const cpu, hv::guest_context* const ctx) {
 				if (++st.streak >= 50000) {
 					if (_InterlockedCompareExchange(&g_hv_panic_dump_claimed, 1, 0) == 0)
 						bugcheck_from_svm_vmexit(cpu, ctx, 0xDEAD00FDULL);
-					cpu->svm.should_stop = true;
-					cpu->stop_virtualization = true;
-					v->rflags |= (1ull << 9);
-					return true;
+					_disable();
+					for (;;) {
+						__halt();
+						_mm_pause();
+					}
 				}
 			} else {
 				st.last_rip = v->rip;
@@ -3895,10 +3999,11 @@ bool handle_vmexit(hv::vcpu* const cpu, hv::guest_context* const ctx) {
 	case vmexit_shutdown: {
 		if (_InterlockedCompareExchange(&g_hv_panic_dump_claimed, 1, 0) == 0)
 			bugcheck_from_svm_vmexit(cpu, ctx, 0xDEAD00FEULL);
-		cpu->svm.should_stop = true;
-		cpu->stop_virtualization = true;
-		v->rflags |= (1ull << 9);
-		return true;
+		_disable();
+		for (;;) {
+			__halt();
+			_mm_pause();
+		}
 	}
 	default:
 		inject_exception(v, amd64_general_protection, 0);
@@ -3940,6 +4045,33 @@ bool handle_vmexit(hv::vcpu* const cpu, hv::guest_context* const ctx) {
 
 	v->rax = ctx->rax;
 	return cpu->stop_virtualization || cpu->svm.should_stop;
+}
+
+extern "C" u64 svm_switch_host_rsp_if_pending_c(hv::vcpu* const cpu, u64 const current_frame_rsp) {
+	static constexpr size_t kSvmFrameSize = 0x260;
+	if (!cpu || !current_frame_rsp)
+		return 0;
+
+	u64 const next_rsp = cpu->svm.host_rsp_next;
+	if (!next_rsp || next_rsp == cpu->svm.host_rsp_current)
+		return 0;
+	if (next_rsp < kSvmFrameSize + 0x1000ull)
+		return 0;
+
+	// 保持与 svm_launch_asm 相同的 8 mod 16 对齐
+	u64 const aligned_top = (next_rsp & ~0xFull) - 8ull;
+	u64 const new_frame_rsp = aligned_top - kSvmFrameSize;
+	if (new_frame_rsp == current_frame_rsp) {
+		cpu->svm.host_rsp_current = next_rsp;
+		return 0;
+	}
+
+	RtlCopyMemory(
+		reinterpret_cast<void*>(new_frame_rsp),
+		reinterpret_cast<const void*>(current_frame_rsp),
+		kSvmFrameSize);
+	cpu->svm.host_rsp_current = next_rsp;
+	return new_frame_rsp;
 }
 
 } // namespace svm

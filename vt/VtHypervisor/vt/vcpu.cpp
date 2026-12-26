@@ -244,7 +244,7 @@ static void dispatch_vm_exit(vcpu* const cpu, vmx_vmexit_reason const reason) {
   // it's safe and avoids reconstructing the EPTP descriptor here.
   {
     auto self_idx = static_cast<uint32_t>(cpu - g_ghv->vcpus);
-    uint64_t my_bit = 1ULL << self_idx;
+    uint64_t my_bit = (self_idx < 64) ? (1ULL << self_idx) : 0ULL;
     if (self_idx < 16)
       _InterlockedIncrement64((volatile LONG64*)&g_ghv->diag_per_vcpu_vmexits[self_idx]);
 
@@ -268,20 +268,19 @@ static void dispatch_vm_exit(vcpu* const cpu, vmx_vmexit_reason const reason) {
       }
     }
 
-    if (g_ghv->pending_ept_invept_bitmap & my_bit) {
-      vmx_invept(invept_all_context, {});
+    if (my_bit && (g_ghv->pending_ept_invept_bitmap & my_bit)) {
       _InterlockedAnd64((volatile LONG64*)&g_ghv->pending_ept_invept_bitmap,
                         (LONG64)~my_bit);
+      vmx_invept(invept_all_context, {});
     }
-    // Deferred 安装 drain: host-handler path enqueued entries; this
-    // vCPU now installs its own EPT for each. eh_install_self is idempotent
-    // (per_vcpu_active_bitmap), so processing the whole queue is safe even
-    // if some entries were already installed for this vCPU.
-    if (g_ghv->pending_ept_install_bitmap & my_bit) {
-      eh::drain_pending_installs(cpu);
+    // Deferred 安装 drain: 先清位再扫描队列，杜绝 Lost Wakeup。
+    if (my_bit && (g_ghv->pending_ept_install_bitmap & my_bit)) {
       _InterlockedAnd64((volatile LONG64*)&g_ghv->pending_ept_install_bitmap,
                         (LONG64)~my_bit);
+      eh::drain_pending_installs(cpu);
     }
+
+    ept_probe_drain_pending(cpu);
 
     // Walk our EPT for PMO 目标 once, capture PDE+PTE so we can verify
     // hardware is consulting the same PTE we modified during 安装.
@@ -376,8 +375,8 @@ bool handle_vm_exit(guest_context* const ctx) {
   // each EPT 条目项 to dummy_page. Runs in host 模式 (Host CR3 寄存器, no EPT) so
   // hiding driver image here is safe 鈥 by now guest is in NTOS, not in our
   // .text.
-  auto const my_bit = 1ULL << cpuid;
-  if ((g_ghv->pending_hide_vcpu_bitmap & my_bit) && __rdtsc() >= g_ghv->pending_hide_tsc_threshold) {
+  auto const my_bit = (cpuid < 64) ? (1ULL << cpuid) : 0ULL;
+  if (my_bit && (g_ghv->pending_hide_vcpu_bitmap & my_bit) && __rdtsc() >= g_ghv->pending_hide_tsc_threshold) {
     _InterlockedIncrement64((volatile LONG64*)&g_ghv->diag_hide_enter);
     auto const pfns  = g_ghv->pending_hide_pfns;
     auto const count = g_ghv->pending_hide_count;
@@ -428,11 +427,22 @@ bool handle_vm_exit(guest_context* const ctx) {
   interrupt_info.flags = static_cast<uint32_t>(
     vmx_vmread(VMCS_CTRL_VMENTRY_INTERRUPTION_INFORMATION_FIELD));
 
-  vmx_vmwrite(VMCS_GUEST_DEBUGCTL, __readmsr(IA32_DEBUGCTL) & (~(IA32_DEBUGCTL_LBR_FLAG || IA32_DEBUGCTL_BTS_FLAG)));
+  {
+    auto const guest_debugctl = vmx_vmread(VMCS_GUEST_DEBUGCTL);
+    auto const masked_debugctl =
+        guest_debugctl & (~static_cast<uint64_t>(IA32_DEBUGCTL_LBR_FLAG | IA32_DEBUGCTL_BTS_FLAG));
+    if (masked_debugctl != guest_debugctl)
+      vmx_vmwrite(VMCS_GUEST_DEBUGCTL, masked_debugctl);
+  }
 
-  vmx_vmwrite(VMCS_GUEST_RTIT_CTL, 0);
-
-  vmx_vmwrite(VMCS_GUEST_LBR_CTL, 0);
+  {
+    int leaf7[4] = {};
+    __cpuidex(leaf7, 7, 0);
+    if ((leaf7[1] & (1 << 25)) != 0)
+      vmx_vmwrite(VMCS_GUEST_RTIT_CTL, 0);
+    if ((leaf7[3] & (1 << 19)) != 0)
+      vmx_vmwrite(VMCS_GUEST_LBR_CTL, 0);
+  }
 
 
   if (interrupt_info.valid) {
@@ -493,10 +503,11 @@ bool handle_vm_exit(guest_context* const ctx) {
     write_gs(static_cast<uint16_t>(vmx_vmread(VMCS_GUEST_GS_SELECTOR)));
     write_ldtr(static_cast<uint16_t>(vmx_vmread(VMCS_GUEST_LDTR_SELECTOR)));
 
-    // FS and GS base 地址
-    _writefsbase_u64(vmx_vmread(VMCS_GUEST_FS_BASE));
-    _writegsbase_u64(vmx_vmread(VMCS_GUEST_GS_BASE));
+    // FS and GS base 地址（改用 MSR 写入以兼容禁用 CR4.FSGSBASE 的环境）
+    __writemsr(IA32_FS_BASE, vmx_vmread(VMCS_GUEST_FS_BASE));
+    __writemsr(IA32_GS_BASE, vmx_vmread(VMCS_GUEST_GS_BASE));
 
+    cpu->cpu_virtualized = false;
     return true;
   }
 
@@ -560,17 +571,53 @@ vcpu* resolve_vcpu_from_host_rsp(uint64_t const rsp_probe, uint64_t* const out_s
   if (out_stack_high)
     *out_stack_high = 0;
 
-  if (!g_ghv || !g_ghv->vcpus)
+  if (!g_ghv || !g_ghv->vcpus || !rsp_probe)
     return nullptr;
 
+  auto const vcpu_begin = reinterpret_cast<uint64_t>(g_ghv->vcpus);
+  auto const vcpu_end = vcpu_begin + static_cast<uint64_t>(g_ghv->vcpu_count) * sizeof(vcpu);
+
   for (unsigned int i = 0; i < g_ghv->vcpu_count; ++i) {
-    auto const base = reinterpret_cast<uint64_t>(g_ghv->vcpus[i].host_stack);
+    auto& cur = g_ghv->vcpus[i];
+    auto const base = reinterpret_cast<uint64_t>(cur.host_stack);
     if (base && rsp_probe >= base && rsp_probe < base + host_stack_size) {
       if (out_stack_low)
         *out_stack_low = base;
       if (out_stack_high)
         *out_stack_high = base + host_stack_size;
-      return &g_ghv->vcpus[i];
+      return &cur;
+    }
+
+    auto const act_low = cur.active_host_stack_low;
+    auto const act_high = cur.active_host_stack_high;
+    if (act_low && act_high > act_low && rsp_probe >= act_low && rsp_probe < act_high) {
+      if (out_stack_low)
+        *out_stack_low = act_low;
+      if (out_stack_high)
+        *out_stack_high = act_high;
+      return &cur;
+    }
+  }
+
+  // 兜底检查 vtcallstack_list 活动栈底锚点（跨平台安全，不依赖 Intel VPID）
+  auto const cap = g_ghv->vtcallstack_list.capacity;
+  if (g_ghv->vtcallstack_list.buffer && cap > 0 && cap <= 1024) {
+    for (size_t j = 0; j < cap; ++j) {
+      auto const sbase = reinterpret_cast<uint64_t>(g_ghv->vtcallstack_list.buffer[j].stack);
+      if (sbase && rsp_probe >= sbase && rsp_probe < sbase + host_stack_size) {
+        if (out_stack_low)
+          *out_stack_low = sbase;
+        if (out_stack_high)
+          *out_stack_high = sbase + host_stack_size;
+        auto const* anchor = reinterpret_cast<uint64_t const*>(sbase);
+        if (anchor[0] == vcpu_host_stack_anchor_magic &&
+            anchor[1] >= vcpu_begin &&
+            anchor[1] < vcpu_end &&
+            ((anchor[1] - vcpu_begin) % sizeof(vcpu)) == 0) {
+          return reinterpret_cast<vcpu*>(anchor[1]);
+        }
+        break;
+      }
     }
   }
   return nullptr;
@@ -807,16 +854,33 @@ static bool validate_and_consume_host_exception_probe(
   return true;
 }
 
-static uint64_t resolve_kernel_rsp_from_kpcr(uint64_t const kpcr, uint64_t const guest_rsp, uint64_t const fallback_rsp) {
+static uint64_t resolve_kernel_rsp_from_kpcr(
+    uint64_t const sys_cr3,
+    uint64_t const kpcr,
+    uint64_t const guest_rsp,
+    uint64_t const fallback_rsp) {
   if (guest_rsp >= 0xFFFF800000000000ULL)
     return guest_rsp;
 
   if (kpcr >= 0xFFFF800000000000ULL) {
-    auto const tss_base = *reinterpret_cast<uint64_t const*>(kpcr + 0x08);
-    if (tss_base >= 0xFFFF800000000000ULL) {
-      auto const rsp0 = *reinterpret_cast<uint64_t const*>(tss_base + 4);
-      if (rsp0 >= 0xFFFF800000000000ULL)
+    uint64_t tss_base = 0;
+    uint64_t rsp0 = 0;
+    if (sys_cr3 != 0) {
+      cr3 sys_cr3_val = {};
+      sys_cr3_val.flags = sys_cr3;
+      if (read_guest_virtual_memory(sys_cr3_val, reinterpret_cast<void*>(kpcr + 0x08), &tss_base, sizeof(tss_base)) == sizeof(tss_base) &&
+          tss_base >= 0xFFFF800000000000ULL &&
+          read_guest_virtual_memory(sys_cr3_val, reinterpret_cast<void*>(tss_base + 4), &rsp0, sizeof(rsp0)) == sizeof(rsp0) &&
+          rsp0 >= 0xFFFF800000000000ULL) {
         return rsp0;
+      }
+    } else {
+      tss_base = *reinterpret_cast<uint64_t const*>(kpcr + 0x08);
+      if (tss_base >= 0xFFFF800000000000ULL) {
+        rsp0 = *reinterpret_cast<uint64_t const*>(tss_base + 4);
+        if (rsp0 >= 0xFFFF800000000000ULL)
+          return rsp0;
+      }
     }
   }
   return fallback_rsp;
@@ -850,10 +914,12 @@ static uint64_t resolve_kernel_rsp_from_kpcr(uint64_t const kpcr, uint64_t const
     uint64_t exit_code  = 0;
     uint64_t guest_krsp = fault_rsp;
     uint64_t orig_hsave = 0;
+    bool     has_svm_state = false;
     uint64_t guest_efer = __readmsr(0xC0000080) & ~(1ULL << 12);
     uint64_t sys_cr3    = (g_ghv && g_ghv->system_cr3.flags) ? g_ghv->system_cr3.flags : 0;
 
     if (cpu && cpu->svm.vmcb) {
+      has_svm_state = true;
       auto const v = cpu->svm.vmcb;
       auto const host_v = reinterpret_cast<svm::vmcb const*>(cpu->svm.host_vmcb);
       exit_code  = v->exitcode;
@@ -866,24 +932,29 @@ static uint64_t resolve_kernel_rsp_from_kpcr(uint64_t const kpcr, uint64_t const
       uint64_t const kpcr = host_kpcr ? host_kpcr : ((v->gs.base >= 0xFFFF800000000000ULL) ? v->gs.base : v->kernel_gs_base);
       uint64_t const kgs  = (v->gs.base >= 0xFFFF800000000000ULL) ? v->kernel_gs_base : v->gs.base;
 
+      // 在仍处于 host_cr3 时通过安全页表遍历解析 guest_krsp
+      guest_krsp = resolve_kernel_rsp_from_kpcr(
+        sys_cr3,
+        kpcr,
+        v->rsp,
+        reinterpret_cast<uint64_t>(cpu->host_stack) + host_stack_size - 0x100);
+
       svm_prepare_stop_c(cpu, nullptr);
 
       if (kpcr >= 0xFFFF800000000000ULL) {
         __writemsr(0xC0000101, kpcr);
         __writemsr(0xC0000102, kgs);
       }
-
-      guest_krsp = resolve_kernel_rsp_from_kpcr(
-        kpcr,
-        v->rsp,
-        reinterpret_cast<uint64_t>(cpu->host_stack) + host_stack_size - 0x100);
     }
 
-    __writemsr(0xC0010117, orig_hsave);
-    __writemsr(0xC0000080, guest_efer);
+    // 硬件安全关闭序：先切 sys_cr3，再在 EFER.SVME==1 时 STGI，最后恢复 HSAVE（非空时）与 EFER
     if (sys_cr3)
       __writecr3(sys_cr3);
-    svm_stgi_asm();
+    if ((__readmsr(0xC0000080) & (1ULL << 12)) != 0)
+      svm_stgi_asm();
+    if (has_svm_state)
+      __writemsr(0xC0010117, orig_hsave);
+    __writemsr(0xC0000080, guest_efer);
     __writecr8(0);
     if (_InterlockedCompareExchange(&g_hv_panic_dump_claimed, 1, 0) != 0) {
       _enable();
@@ -940,13 +1011,13 @@ static uint64_t resolve_kernel_rsp_from_kpcr(uint64_t const kpcr, uint64_t const
 
   uint64_t const kpcr = (g_gs >= 0xFFFF800000000000ULL) ? g_gs : g_kgs;
   uint64_t const kgs  = (g_gs >= 0xFFFF800000000000ULL) ? g_kgs : g_gs;
-  _writefsbase_u64(g_fs);
+  __writemsr(IA32_FS_BASE, g_fs);
   if (kpcr >= 0xFFFF800000000000ULL) {
-    _writegsbase_u64(kpcr);
+    __writemsr(IA32_GS_BASE, kpcr);
     __writemsr(0xC0000102, kgs);
   }
 
-  uint64_t const guest_krsp = resolve_kernel_rsp_from_kpcr(kpcr, g_rsp, fault_rsp);
+  uint64_t const guest_krsp = resolve_kernel_rsp_from_kpcr(0, kpcr, g_rsp, fault_rsp);
   vmx_vmxoff();
   __writecr8(0);
 
@@ -964,8 +1035,14 @@ void handle_host_interrupt(trap_frame* const frame) {
   switch (frame->vector) {
   // host NMIs
   case nmi: {
-    if (!svm::available())
-      inject_nmi();
+    if (!svm::available()) {
+      auto* const cpu = resolve_vcpu_from_host_rsp(frame->rsp);
+      if (cpu)
+        _InterlockedIncrement(reinterpret_cast<volatile long*>(&cpu->queued_nmis));
+      auto ctrl = read_ctrl_proc_based();
+      ctrl.nmi_window_exiting = 1;
+      write_ctrl_proc_based(ctrl);
+    }
     break;
   }
   // host exceptions
@@ -1035,6 +1112,15 @@ bool virtualize_cpu(vcpu* const cpu) {
 		static_cast<unsigned long>(KeGetCurrentIrql()),
 		static_cast<unsigned long>(KeGetCurrentProcessorIndex()));
   cache_cpu_data(cpu->cached);
+  if (cpu->host_stack) {
+    auto const stack_base = reinterpret_cast<uint64_t>(cpu->host_stack);
+    cpu->active_host_stack_low = stack_base;
+    cpu->active_host_stack_high = stack_base + host_stack_size;
+    auto* const anchor = reinterpret_cast<uint64_t*>(cpu->host_stack);
+    anchor[0] = vcpu_host_stack_anchor_magic;
+    anchor[1] = reinterpret_cast<uint64_t>(cpu);
+  }
+  cpu->cpu_virtualized = false;
 	LOG_DEBUG(_XOR_("[VtHypervisor:VCPU] cpu=%lu stage=cache-after\n"), index);
 
 	LOG_DEBUG(_XOR_("[VtHypervisor:VCPU] cpu=%lu stage=svm-available-before\n"), index);
@@ -1130,6 +1216,7 @@ bool virtualize_cpu(vcpu* const cpu) {
     return false;
   }
 
+  cpu->cpu_virtualized = true;
   LOG_DEBUG(_XOR_("[VtHypervisor] Launched VM on VCPU#%i.\n"), KeGetCurrentProcessorIndex() + 1);
 
   hypercall_input input;
@@ -1140,15 +1227,9 @@ bool virtualize_cpu(vcpu* const cpu) {
     LOG_DEBUG(_XOR_("[VtHypervisor] Successfully pinged the hypervisor.\n"));
 
   cpu->vm_exit_tsc_overhead      = measure_vm_exit_tsc_overhead();
-  cpu->vm_exit_mperf_overhead    = measure_vm_exit_mperf_overhead();
-  cpu->vm_exit_ref_tsc_overhead  = measure_vm_exit_ref_tsc_overhead();
 
   LOG_DEBUG(_XOR_("[VtHypervisor] Measured VM-exit overhead (TSC = %zi).\n"),
     cpu->vm_exit_tsc_overhead);
-  LOG_DEBUG(_XOR_("[VtHypervisor] Measured VM-exit overhead (MPERF = %zi).\n"),
-    cpu->vm_exit_mperf_overhead);
-  LOG_DEBUG(_XOR_("[VtHypervisor] Measured VM-exit overhead (CPU_CLK_UNHALTED.REF_TSC = %zi).\n"),
-    cpu->vm_exit_ref_tsc_overhead);
 
   return true;
 }

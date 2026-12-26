@@ -527,6 +527,12 @@ namespace hv {
 
 
         g_ghv->vcpu_count = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        if (g_ghv->vcpu_count == 0 || g_ghv->vcpu_count > 64) {
+            LOG_DEBUG(_XOR_("[VtHypervisor] Unsupported active processor count=%u (max supported 64).\n"),
+                g_ghv->vcpu_count);
+            g_ghv->vcpu_count = 0;
+            return false;
+        }
         g_ghv->cr3_monitor_lock.initialize();
         // 大小尺寸 of the vcpu 数组
         auto const arr_size = sizeof(vcpu) * g_ghv->vcpu_count;
@@ -622,21 +628,6 @@ namespace hv {
         LOG_DEBUG(_XOR_("[VtHypervisor] Mapped all of physical memory to address 0x%zX.\n"),
             reinterpret_cast<uint64_t>(host_physical_memory_base));
 
-
-        g_ghv->protect_list.active_list_head = nullptr;
-        g_ghv->protect_list.free_list_head = &g_ghv->protect_list.buffer[0];
-        for (size_t i = 0; i < g_ghv->protect_list.capacity - 1; ++i)
-            g_ghv->protect_list.buffer[i].next = &g_ghv->protect_list.buffer[i + 1];
-        g_ghv->protect_list.buffer[g_ghv->protect_list.capacity - 1].next = nullptr;
-
-
-
-        g_ghv->cr3_monitor_list.active_list_head = nullptr;
-        g_ghv->cr3_monitor_list.free_list_head = &g_ghv->cr3_monitor_list.buffer[0];
-        for (size_t i = 0; i < g_ghv->cr3_monitor_list.capacity - 1; ++i)
-            g_ghv->cr3_monitor_list.buffer[i].next = &g_ghv->cr3_monitor_list.buffer[i + 1];
-        g_ghv->cr3_monitor_list.buffer[g_ghv->cr3_monitor_list.capacity - 1].next = nullptr;
-
         g_ghv->vtcall_list.active_list_head = nullptr;
         g_ghv->vtcall_list.free_list_head = &g_ghv->vtcall_list.buffer[0];
         for (size_t i = 0; i < g_ghv->vtcall_list.capacity - 1; ++i)
@@ -714,7 +705,8 @@ namespace hv {
             unpin_current_thread_from_processor(&previous);
         }
         if (all_stopped) {
-            for (unsigned long i = 0; i < started_count; ++i)
+            // 释放全部 0..vcpu_count-1 预分配的 svm_vcpu_state（含未启动核 ~18.3 MiB NPT 池），避免部分启动失败内存泄漏。
+            for (unsigned long i = 0; i < g_ghv->vcpu_count; ++i)
                 svm::destroy_vcpu_state(&g_ghv->vcpus[i]);
         }
         return all_stopped;
@@ -929,85 +921,6 @@ namespace hv {
 
     }
 
-    bool add_protect_process(uint64_t process)
-    {
-        if (!g_ghv->protect_list.free_list_head)
-            return false;
-
-
-
-        auto const hook_node = g_ghv->protect_list.free_list_head;
-        g_ghv->protect_list.free_list_head = hook_node->next;
-
-
-        hook_node->next = g_ghv->protect_list.active_list_head;
-        g_ghv->protect_list.active_list_head = hook_node;
-
-
-        hook_node->process = process;
-
-
-        return true;
-
-    }
-
-    void remove_protect_process(uint64_t process)
-    {
-
-        if (!g_ghv->protect_list.active_list_head)
-            return;
-
-        // the head is the 目标 node
-        if (g_ghv->protect_list.active_list_head->process == process) {
-            auto const new_head = g_ghv->protect_list.active_list_head->next;
-
-            // add to the 释放 list
-            g_ghv->protect_list.active_list_head->next = g_ghv->protect_list.free_list_head;
-            g_ghv->protect_list.free_list_head = g_ghv->protect_list.active_list_head;
-
-            // 卸载移除 from the active list
-            g_ghv->protect_list.active_list_head = new_head;
-        }
-        else {
-            auto prev = g_ghv->protect_list.active_list_head;
-
-            // search for the node BEFORE the 目标 node (prev if this was doubly)
-            while (prev->next) {
-                if (prev->next->process == process)
-                    break;
-
-                prev = prev->next;
-            }
-
-            if (!prev->next)
-                return;
-
-            auto const new_next = prev->next->next;
-
-            // add to the 释放 list
-            prev->next->next = g_ghv->protect_list.free_list_head;
-            g_ghv->protect_list.free_list_head = prev->next;
-
-            // 卸载移除 from the active list
-            prev->next = new_next;
-        }
-
-    }
-
-    ghv_protect_list_node* find_protect_process(uint64_t process)
-    {
-        for (auto curr = g_ghv->protect_list.active_list_head; curr; curr = curr->next) {
-
-            if (curr->process == process)
-                return curr;
-
-        }
-
-        return nullptr;
-    }
-
-
-
     ghv_vtcall_list_node* add_vtcall_node() {
 
         g_ghv->vtcall_lock.acquire();
@@ -1202,7 +1115,7 @@ namespace hv {
 
         g_ghv->vtcallstack_list.lock.release();
 
-
+        return true;
 
     }
 
@@ -1314,93 +1227,6 @@ namespace hv {
         _InterlockedExchange8((volatile char*)&cpu->pending_state, 0);
         if (node)
             remove_vtcallstack_node(node);
-    }
-
-
-    bool add_cr3_monitor_thread(uint64_t process,uint64_t thread)
-    {
-        if (!g_ghv->cr3_monitor_list.free_list_head)
-            return false;
-
-
-        for (auto curr = g_ghv->cr3_monitor_list.active_list_head; curr; curr = curr->next)
-        {
-
-			if (curr->thread == thread)
-				return false;
-
-		}
-
-
-        auto const hook_node = g_ghv->cr3_monitor_list.free_list_head;
-        g_ghv->cr3_monitor_list.free_list_head = hook_node->next;
-
-
-        hook_node->next = g_ghv->cr3_monitor_list.active_list_head;
-        g_ghv->cr3_monitor_list.active_list_head = hook_node;
-
-
-        hook_node->process = process;
-        hook_node->thread = thread;
-
-
-        return true;
-
-    }
-
-    void remove_cr3_monitor_thread(uint64_t process,uint64_t thread)
-    {
-
-        if (!g_ghv->cr3_monitor_list.active_list_head)
-            return;
-
-        // the head is the 目标 node
-        if (g_ghv->cr3_monitor_list.active_list_head->process == process && g_ghv->cr3_monitor_list.active_list_head->thread == thread) {
-            auto const new_head = g_ghv->cr3_monitor_list.active_list_head->next;
-
-            // add to the 释放 list
-            g_ghv->cr3_monitor_list.active_list_head->next = g_ghv->cr3_monitor_list.free_list_head;
-            g_ghv->cr3_monitor_list.free_list_head = g_ghv->cr3_monitor_list.active_list_head;
-
-            // 卸载移除 from the active list
-            g_ghv->cr3_monitor_list.active_list_head = new_head;
-        }
-        else {
-            auto prev = g_ghv->cr3_monitor_list.active_list_head;
-
-            // search for the node BEFORE the 目标 node (prev if this was doubly)
-            while (prev->next) {
-                if (prev->next->process == process && prev->next->thread == thread)
-                    break;
-
-                prev = prev->next;
-            }
-
-            if (!prev->next)
-                return;
-
-            auto const new_next = prev->next->next;
-
-            // add to the 释放 list
-            prev->next->next = g_ghv->cr3_monitor_list.free_list_head;
-            g_ghv->cr3_monitor_list.free_list_head = prev->next;
-
-            // 卸载移除 from the active list
-            prev->next = new_next;
-        }
-
-    }
-
-    ghv_cr3_monitor_thread_list_node* find_cr3_monitor_thread(uint64_t process,uint64_t thread)
-    {
-        for (auto curr = g_ghv->cr3_monitor_list.active_list_head; curr; curr = curr->next) {
-
-            if (curr->thread == thread)
-                return curr;
-
-        }
-
-        return nullptr;
     }
 
     // ====== VT log ring (Stage 锟? ======

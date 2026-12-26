@@ -32,7 +32,7 @@ static payload_u64 PayloadReadDummyPfnForVcpu(payload_u64 vcpu, payload_u64* out
         return 0;
 
     payload_u64 dummy_field = 0;
-    if ((g_cached_hv_diag.flags & 2ull) != 0)
+    if ((g_cached_hv_diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0)
     {
         if (!g_cached_hv_diag.vcpu_off_svm_npt ||
             !g_cached_hv_diag.svm_npt_off_dummy_page_pfn ||
@@ -128,7 +128,7 @@ static payload_u64 PayloadBridgeHandleHvDiag(payload_guest_context* ctx, payload
         diag.driver_unload = 0;
         PayloadRedirectLegacyDiagPointersToShadows(&diag);
     }
-    diag.flags |= 0x2ull; // payload supplied diag
+    diag.flags |= MAPCTL_HV_DIAG_FLAG_PAYLOAD_SUPPLIED;
 
     payload_u64 guest_cr3 = 0;
     bool copied =
@@ -272,14 +272,22 @@ static bool PayloadBridgeQueuePendingHidePfn(payload_u64 pfn)
         return false;
     }
 
-    LONG idx = _InterlockedIncrement((volatile LONG*)count_field) - 1;
-    if (idx < 0 || (payload_u64)idx >= kPendingHideCapacity)
+    static volatile LONG s_pending_hide_queue_lock = 0;
+    while (_InterlockedCompareExchange(&s_pending_hide_queue_lock, 1, 0) != 0)
+        _mm_pause();
+
+    unsigned int cur = PayloadReadHostU32(count_field);
+    if ((payload_u64)cur >= kPendingHideCapacity)
     {
-        PayloadWriteHostU32(count_field, (unsigned int)kPendingHideCapacity);
+        _InterlockedExchange(&s_pending_hide_queue_lock, 0);
         return false;
     }
 
-    PayloadWriteHostU64(pfns_base + (payload_u64)idx * sizeof(payload_u64), pfn);
+    // 先写完整 PFN 数据 + 内存屏障，最后发布 count，杜绝读者读到未初始化项。
+    PayloadWriteHostU64(pfns_base + (payload_u64)cur * sizeof(payload_u64), pfn);
+    _ReadWriteBarrier();
+    PayloadWriteHostU32(count_field, cur + 1);
+    _InterlockedExchange(&s_pending_hide_queue_lock, 0);
     return true;
 }
 
@@ -314,6 +322,7 @@ static bool PayloadBridgeAppendLegacyProtectRange(payload_u64 base, payload_u64 
     payload_u64 entry = ranges + (payload_u64)count * g_cached_hv_diag.ghv_prot_range_stride;
     PayloadWriteHostU64(entry + g_cached_hv_diag.ghv_prot_range_off_base, base);
     PayloadWriteHostU64(entry + g_cached_hv_diag.ghv_prot_range_off_end, end);
+    _ReadWriteBarrier();
     PayloadWriteHostU32(count_field, count + 1);
     return true;
 }
@@ -588,7 +597,7 @@ static payload_u64 PayloadBridgeHandleReadPhysMem(payload_guest_context* ctx, pa
     if (!ctx)
         return 0;
 
-    payload_u64 copied = PayloadBridgeCopyPhysToGuest(ctx->rcx, ctx->rdx, ctx->r8);
+    payload_u64 copied = PayloadBridgeCopyPhysToGuest(ctx->rdx, ctx->rcx, ctx->r8);
     if (copied != ctx->r8)
         _InterlockedIncrement64((volatile LONG64*)&g_bridge_self_mem_fail);
     _InterlockedExchangeAdd64((volatile LONG64*)&g_bridge_self_mem_bytes, (LONG64)copied);

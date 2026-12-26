@@ -396,6 +396,7 @@ void destroy_vcpu_state(hv::vcpu* const cpu) {
 	cpu->svm.exec_asid = 0;
 	cpu->svm.allocated = false;
 	cpu->svm.launched = false;
+	cpu->cpu_virtualized = false;
 	cpu->svm.resident_loop = 0;
 	cpu->svm.resident_ack = 0;
 }
@@ -604,6 +605,7 @@ bool launch_vcpu(hv::vcpu* const cpu) {
 	}
 
 	cpu->svm.launched = true;
+	cpu->cpu_virtualized = true;
 	if (index < RTL_NUMBER_OF(g_launch_stage))
 		g_launch_stage[index] = launch_stage_success;
 	LOG_DEBUG(_XOR_("[YVT-SVM-LAUNCH] cpu=%lu stage=asm-return launched=1 marker=%lu\n"),

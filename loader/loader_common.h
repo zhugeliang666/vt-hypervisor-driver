@@ -133,6 +133,7 @@ typedef struct _DRV_BOOT_CONFIG_EX
     DRV_LEASE_TICKET_DATA LeaseTicket; // 服务端签发的非 DMA 模式短周期租约
 } DRV_BOOT_CONFIG_EX, *PDRV_BOOT_CONFIG_EX;
 static_assert(sizeof(DRV_BOOT_CONFIG_EX) == 980, "DRV_BOOT_CONFIG_EX must be 980 bytes");
+#pragma pack(pop)
 
 #pragma pack(push, 1)
 typedef struct _DRV_USER_PAYLOAD_ANCHOR

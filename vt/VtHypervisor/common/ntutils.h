@@ -221,15 +221,11 @@ public:
 
 	void InitNtSymbol();
 
-	void add_protect_process(PEPROCESS process);
-
 	void clear_game_process(PEPROCESS process);
 
 	void add_game_process(PEPROCESS process);
 
 	void remove_game_process(PEPROCESS process);
-
-	void remove_protect_process(PEPROCESS process);
 
 	
 };

@@ -97,7 +97,8 @@
       <PreprocessorDefinitions>MAPDRIVER_AUTO_ONEKEY_LOAD=$(MapDriverAutoOneKey);MAPDRIVER_AUTO_ONEKEY_RETURN_FAILURE=$(MapDriverAutoOneKeyReturnFailure);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <ClCompile>
-      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <WarningLevel>Level3</WarningLevel>
+      <AdditionalOptions>/utf-8 /we4706 /we4715 /we4700 /we4701 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <ClCompile>
       <TreatWarningAsError>false</TreatWarningAsError>
@@ -111,7 +112,7 @@
       <FileDigestAlgorithm>sha256</FileDigestAlgorithm>
     </DriverSign>
     <ClCompile>
-      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+      <WarningLevel>Level3</WarningLevel>
     </ClCompile>
     <ClCompile>
       <TreatWarningAsError>false</TreatWarningAsError>
@@ -119,7 +120,7 @@
       <DebugInformationFormat>None</DebugInformationFormat>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <LanguageStandard_C>stdc17</LanguageStandard_C>
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/utf-8 /we4706 /we4715 /we4700 /we4701 %(AdditionalOptions)</AdditionalOptions>
       <PreprocessorDefinitions>MAPDRIVER_AUTO_ONEKEY_LOAD=$(MapDriverAutoOneKey);MAPDRIVER_AUTO_ONEKEY_RETURN_FAILURE=$(MapDriverAutoOneKeyReturnFailure);%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>

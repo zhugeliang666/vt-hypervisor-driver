@@ -115,6 +115,8 @@ enum VT_HYPERCALL_CODE : ULONG64
     VT_HC_PAYLOAD_PING = 93,
     VT_HC_VERIFY_HIDE_PFN_LIST = 94,
     VT_HC_UNHIDE_PFN_LIST = 95,
+    VT_HC_SET_MACHENIKE_STATUS = 96,
+    VT_HC_GET_MACHENIKE_STATUS = 97,
 };
 
 enum VT_EH_VIEW_MODE : ULONG
@@ -139,6 +141,8 @@ static_assert(VT_HC_SET_PAYLOAD_MODE == 92, "VT hypercall ABI drift");
 static_assert(VT_HC_PAYLOAD_PING == 93, "VT hypercall ABI drift");
 static_assert(VT_HC_VERIFY_HIDE_PFN_LIST == 94, "VT hypercall ABI drift");
 static_assert(VT_HC_UNHIDE_PFN_LIST == 95, "VT hypercall ABI drift");
+static_assert(VT_HC_SET_MACHENIKE_STATUS == 96, "VT hypercall ABI drift");
+static_assert(VT_HC_GET_MACHENIKE_STATUS == 97, "VT hypercall ABI drift");
 
 typedef struct _VT_HYPERCALL_INPUT
 {
@@ -351,6 +355,10 @@ class VtEngine
                                 _In_ ULONG64 Arg5 = 0);
 
     // 3. 探针与常驻诊断状态查询
+    static BOOLEAN ProbeHypervisorActive(_In_opt_ PMACHENIKE_KERNEL_INTERFACE UserVar = NULL,
+                                         _Out_opt_ PBOOLEAN OutHvOk = NULL,
+                                         _Out_opt_ PBOOLEAN OutPayloadOk = NULL,
+                                         _Out_opt_ PULONG64 OutPong = NULL);
     static BOOLEAN PingHv(VOID);
     static BOOLEAN PingPayload(_In_ ULONG64 Nonce, _Out_opt_ PULONG64 OutPong);
     static BOOLEAN GetPayloadStatus(_Out_ payload_status *OutStatus);

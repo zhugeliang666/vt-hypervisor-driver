@@ -83,6 +83,33 @@ static uint64_t find_blank_host(uint64_t start, uint64_t max_scan, uint64_t targ
     return 0;
 }
 
+static bool is_rip_relative_or_branch(const hde64s& hs) {
+    if (hs.flags & F_RELATIVE)
+        return true;
+    if ((hs.flags & F_MODRM) && hs.modrm_mod == 0 && hs.modrm_rm == 5)
+        return true;
+    return false;
+}
+
+static bool has_rip_relative_or_branch(const uint8_t* bytes, uint32_t total_size) {
+    if (!bytes || !total_size || total_size > 20)
+        return true;
+    uint32_t off = 0;
+    while (off < total_size) {
+        hde64s hs{};
+        uint32_t len = hde64_disasm(bytes + off, &hs);
+        if (!len || (hs.flags & F_ERROR) || off + len > total_size)
+            return true;
+        if (is_rip_relative_or_branch(hs))
+            return true;
+        off += len;
+    }
+    return false;
+}
+
+// 统一文件作用域安装自旋锁，串行化 install_host_impl 与 install_host_impl_deferred。
+static volatile long g_vh_install_lock = 0;
+
 // 计算从 target_va 开始的指令块尺寸（>= 3 字节）。
 // 使用 target_cr3 从 Guest 内存读取，并将原始字节（至多 20 字节被替换指令，以及后随指令的 3 字节）捕获写入输出指针。
 static bool disasm_target_host(uint64_t target_va, uint64_t target_cr3,
@@ -103,7 +130,7 @@ static bool disasm_target_host(uint64_t target_va, uint64_t target_cr3,
     while (size < 3 && size < sizeof(code_buf)) {
         hde64s hs{};
         hde64_disasm(code_buf + size, &hs);
-        if (hs.len == 0)
+        if (hs.len == 0 || (hs.flags & F_ERROR) || is_rip_relative_or_branch(hs))
             return false;
         size += hs.len;
     }
@@ -281,6 +308,9 @@ static bool alloc_trampoline(uint64_t target_va, const uint8_t* old_bytes,
                               uint64_t& out_tramp_va,
                               uint64_t& out_bp_rip,
                               uint64_t& out_target_resume) {
+    if (has_rip_relative_or_branch(old_bytes, size))
+        return false;
+
     auto& pool = g_ghv->tramp_pool;
     pool.lock.acquire();
 
@@ -390,8 +420,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
     // 首个穿透的 vCPU 分配条目项/槽位/跳板并写入 0F01C1 存根机器码。
     // 后续并发进入的 vCPU 发现槽位已被占用，将跳过这些初始化步骤。
     // 随后每个 vCPU 无条件在各自私有的 EPT 页表树中完成安装。
-    static volatile long s_install_lock = 0;
-    while (_InterlockedCompareExchange(&s_install_lock, 1, 0) != 0)
+    while (_InterlockedCompareExchange(&g_vh_install_lock, 1, 0) != 0)
         _mm_pause();
 
     g_ghv->diag_install_last_target = target_va;
@@ -414,7 +443,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
     auto target_cr3 = effective_cr3_for_target(process, target_va);
     if (!target_cr3) {
         g_ghv->diag_install_last_fail = 1;
-        s_install_lock = 0;
+        _InterlockedExchange(&g_vh_install_lock, 0);
         return false;
     }
     bump_step(1 << 3);
@@ -424,7 +453,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
         slot_idx = find_free_slot();
         if (slot_idx < 0) {
             g_ghv->diag_install_last_fail = 2;
-            s_install_lock = 0;
+            _InterlockedExchange(&g_vh_install_lock, 0);
             return false;
         }
         bump_step(1 << 4);
@@ -436,7 +465,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
         if (!disasm_target_host(target_va, target_cr3, instr_size, next_va,
                                  old_bytes, next_old)) {
             g_ghv->diag_install_last_fail = 3;
-            s_install_lock = 0;
+            _InterlockedExchange(&g_vh_install_lock, 0);
             return false;
         }
         g_ghv->diag_install_last_instr_size = instr_size;
@@ -448,7 +477,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
                                       &entry_freshly_allocated);
         if (!entry) {
             g_ghv->diag_install_last_fail = 4;
-            s_install_lock = 0;
+            _InterlockedExchange(&g_vh_install_lock, 0);
             return false;
         }
         bump_step(1 << 6);
@@ -463,7 +492,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
             g_ghv->diag_install_pool_kernel_slots = g_ghv->tramp_pool.kernel_slot_count;
             if (entry_freshly_allocated)
                 eh::free_entry(entry);
-            s_install_lock = 0;
+            _InterlockedExchange(&g_vh_install_lock, 0);
             return false;
         }
         bump_step(1 << 7);
@@ -525,7 +554,7 @@ bool install_host_impl(vcpu* cpu, PEPROCESS process, uint64_t target_va,
         g_ghv->diag_pmo_pte_after[self_idx_diag] =
             *(volatile uint64_t*)g_ghv->diag_ieh_last_pte_addr;
 
-    s_install_lock = 0;
+    _InterlockedExchange(&g_vh_install_lock, 0);
     return true;
 }
 
@@ -560,15 +589,14 @@ bool install_host_impl_deferred(vcpu* cpu, PEPROCESS process, uint64_t target_va
         }
     }
 
-    static volatile long s_install_lock = 0;
-    while (_InterlockedCompareExchange(&s_install_lock, 1, 0) != 0)
+    while (_InterlockedCompareExchange(&g_vh_install_lock, 1, 0) != 0)
         _mm_pause();
 
     auto target_cr3 = effective_cr3_for_target(process, target_va);
-    if (!target_cr3) { s_install_lock = 0; return false; }
+    if (!target_cr3) { _InterlockedExchange(&g_vh_install_lock, 0); return false; }
 
     int slot_idx = find_free_slot();
-    if (slot_idx < 0) { s_install_lock = 0; return false; }
+    if (slot_idx < 0) { _InterlockedExchange(&g_vh_install_lock, 0); return false; }
 
     uint32_t instr_size = 0;
     uint64_t next_va = 0;
@@ -576,21 +604,21 @@ bool install_host_impl_deferred(vcpu* cpu, PEPROCESS process, uint64_t target_va
     uint8_t next_old[20] = {};
     if (!disasm_target_host(target_va, target_cr3, instr_size, next_va,
                              old_bytes, next_old)) {
-        s_install_lock = 0; return false;
+        _InterlockedExchange(&g_vh_install_lock, 0); return false;
     }
 
     bool entry_freshly_allocated = false;
     auto entry = eh::eh_prepare_entry(process, target_va, /*full_zero=*/false,
                                        /*is_fake_page=*/false,
                                        &entry_freshly_allocated);
-    if (!entry) { s_install_lock = 0; return false; }
+    if (!entry) { _InterlockedExchange(&g_vh_install_lock, 0); return false; }
 
     bool is_kernel = (target_va >= 0xFFFF800000000000ULL);
     uint64_t tramp_va = 0, bp_rip = 0, target_resume = 0;
     if (!alloc_trampoline(target_va, old_bytes, instr_size, is_kernel,
                           tramp_va, bp_rip, target_resume)) {
         if (entry_freshly_allocated) eh::free_entry(entry);
-        s_install_lock = 0; return false;
+        _InterlockedExchange(&g_vh_install_lock, 0); return false;
     }
 
     auto fake_target_hva = eh::eh_get_fake_hva_for_entry(entry, target_va);
@@ -623,7 +651,7 @@ bool install_host_impl_deferred(vcpu* cpu, PEPROCESS process, uint64_t target_va
     // 当前 vCPU 立即安装本核私有 EPT；其他 vCPU 延迟至 vmexit 时排空安装。
     eh::eh_install_all_deferred(cpu, entry);
 
-    s_install_lock = 0;
+    _InterlockedExchange(&g_vh_install_lock, 0);
     return true;
 }
 
@@ -750,7 +778,13 @@ void vmcall_vh_disable(vcpu* const cpu) {
 void vmcall_vh_remove(vcpu* const cpu) {
     auto process   = reinterpret_cast<PEPROCESS>(cpu->ctx->rcx);
     auto target_va = cpu->ctx->rdx;
-    auto cpu_bit = 1ULL << static_cast<uint32_t>(cpu - g_ghv->vcpus);
+    auto const self_idx = static_cast<uint32_t>(cpu - g_ghv->vcpus);
+    if (self_idx >= 64) {
+        cpu->ctx->rax = 0;
+        skip_instruction();
+        return;
+    }
+    auto cpu_bit = 1ULL << self_idx;
 
     int idx = vh::find_slot_by_address(target_va);
     if (idx < 0) {
@@ -759,36 +793,46 @@ void vmcall_vh_remove(vcpu* const cpu) {
         return;
     }
     auto& slot = g_vt_hook_table[idx];
+    slot.data.isEnable = false;
 
     auto target_cr3 = vh::effective_cr3_for_target(slot.data.process, target_va);
     auto blank_mem  = slot.data.blankMemory;
+    (void)blank_mem;
 
     // 通过与 eh_install 相同的逐 vCPU 路径卸载移除 EPT 钩子。
     auto& t = g_ghv->ept_hook_table;
-    auto remove_one = [&](uint64_t va) {
+    bool all_vcpus_detached = true;
+    auto remove_one = [&](uint64_t va) -> bool {
         auto va_page = va & ~static_cast<uint64_t>(0xFFF);
         t.lock.acquire();
         auto e = eh::find_entry_locked(target_cr3, va_page);
-        if (!e) { t.lock.release(); return; }
+        if (!e) { t.lock.release(); return true; }
         bool was_active = (e->per_vcpu_active_bitmap & cpu_bit) != 0;
         if (was_active)
             e->per_vcpu_active_bitmap &= ~cpu_bit;
         auto orig_pfn = e->orig_pfn;
         bool free_now = (e->per_vcpu_active_bitmap == 0);
-        if (free_now)
+        if (free_now) {
+            eh::cancel_pending_ept_install(e);
             eh::free_entry_locked(e);
+        }
         t.lock.release();
 
         if (was_active)
             remove_ept_hook(cpu->ept, orig_pfn);
+        return free_now;
     };
     if (target_cr3) {
-        remove_one(target_va);
-        // blank_mem 不再挂接 EPT 钩子（通过 #BP 陷阱接管），无需卸载移除。
+        all_vcpus_detached = remove_one(target_va);
     }
 
-    // 在最后一个 CPU 上彻底清除槽位（此处让每个 CPU 都执行清除；具备无害幂等性）。
-    memset(&slot, 0, sizeof(slot));
+    // 仅在全核均已摘除 EPT 视图（per_vcpu_active_bitmap == 0）后才释放跳板并清零全局槽位，
+    // 防止首核过早清槽导致其他核命中残留 VMCALL 崩溃或跳板永久泄漏。
+    if (all_vcpus_detached) {
+        if (slot.trampoline_va)
+            vh::free_trampoline(slot.trampoline_va);
+        memset(&slot, 0, sizeof(slot));
+    }
 
     (void)process;
     cpu->ctx->rax = 1;
@@ -796,7 +840,13 @@ void vmcall_vh_remove(vcpu* const cpu) {
 }
 
 void vmcall_vh_uninit(vcpu* const cpu) {
-    auto cpu_bit = 1ULL << static_cast<uint32_t>(cpu - g_ghv->vcpus);
+    auto const self_idx = static_cast<uint32_t>(cpu - g_ghv->vcpus);
+    if (self_idx >= 64) {
+        cpu->ctx->rax = 0;
+        skip_instruction();
+        return;
+    }
+    auto cpu_bit = 1ULL << self_idx;
     auto& t = g_ghv->ept_hook_table;
 
     // 最后一个 vCPU 检测：在反初始化位图中清除本核位，观察到位图归零的 vCPU

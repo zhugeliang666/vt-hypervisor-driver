@@ -389,9 +389,16 @@ static payload_u64 PayloadEhPrepareEntry(payload_u64 process,
     PayloadWriteHostU64(entry + g_cached_hv_diag.ept_hook_entry_off_per_vcpu_active_bitmap, 0);
 
     if (full_zero)
+    {
         PayloadZeroMemory((void*)fake, PAGE_SIZE);
+    }
     else if (!PayloadPmoReadGuestBufferCr3(process_cr3, va_page, (void*)fake, PAGE_SIZE))
-        PayloadZeroMemory((void*)fake, PAGE_SIZE);
+    {
+        // 读原页失败时严禁以全 0x00 页继续安装，立即释放回滚。
+        PayloadEhFreeEntryLocked(table, entry);
+        PayloadEhTableUnlock(table);
+        return 0;
+    }
 
     PayloadEhTableUnlock(table);
     if (freshly) *freshly = true;
@@ -501,6 +508,35 @@ static bool PayloadPmoFindFreeHookSlot(payload_u64* out_slot)
     return false;
 }
 
+static bool PayloadInstructionHasRipRelativeOrBranch(const hde64s* hs)
+{
+    if (!hs)
+        return true;
+    if (hs->flags & F_RELATIVE)
+        return true;
+    if ((hs->flags & F_MODRM) && hs->modrm_mod == 0 && hs->modrm_rm == 5)
+        return true;
+    return false;
+}
+
+static bool PayloadBytesContainRipRelativeOrBranch(const unsigned char* bytes, unsigned int total_size)
+{
+    if (!bytes || !total_size || total_size > 20)
+        return true;
+    unsigned int off = 0;
+    while (off < total_size)
+    {
+        hde64s hs = {};
+        unsigned int len = hde64_disasm(bytes + off, &hs);
+        if (!len || (hs.flags & F_ERROR) || off + len > total_size)
+            return true;
+        if (PayloadInstructionHasRipRelativeOrBranch(&hs))
+            return true;
+        off += len;
+    }
+    return false;
+}
+
 static bool PayloadPmoDisasmTarget(payload_u64 guest_cr3,
                                    payload_u64 target_va,
                                    unsigned int* out_size,
@@ -521,6 +557,8 @@ static bool PayloadPmoDisasmTarget(payload_u64 guest_cr3,
         hde64s hs = {};
         unsigned int len = hde64_disasm(code + size, &hs);
         if (!len || (hs.flags & F_ERROR))
+            return false;
+        if (PayloadInstructionHasRipRelativeOrBranch(&hs))
             return false;
         size += len;
     }
@@ -554,6 +592,8 @@ static bool PayloadPmoAllocTrampoline(payload_u64 target_va,
     if (out_bp_rip) *out_bp_rip = 0;
     if (out_target_resume) *out_target_resume = 0;
     if (!target_va || !old_bytes || !old_size || old_size > 20)
+        return false;
+    if (PayloadBytesContainRipRelativeOrBranch(old_bytes, old_size))
         return false;
 
     payload_u64 pool = g_payload_tramp_pool_base;
@@ -945,9 +985,12 @@ static bool PayloadPmoInstallLegacyHookNative(payload_u64 process,
             PayloadPmoFreeTrampoline(tramp_va);
         if (entry && entry_freshly_allocated)
         {
-            PayloadEhTableLock(PayloadEhTableBase());
-            PayloadEhFreeEntryLocked(PayloadEhTableBase(), entry);
-            PayloadEhTableUnlock(PayloadEhTableBase());
+            payload_u64 eh_table = PayloadEhTableBase();
+            if (eh_table && PayloadEhTableLock(eh_table))
+            {
+                PayloadEhFreeEntryLocked(eh_table, entry);
+                PayloadEhTableUnlock(eh_table);
+            }
         }
     }
 

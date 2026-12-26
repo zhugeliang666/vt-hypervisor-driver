@@ -230,9 +230,10 @@ static payload_u64 PayloadMgmtEhFindEntryByProcessVa(payload_u64 process, payloa
     return entry;
 }
 
-static bool PayloadMgmtEhReleaseCurrent(payload_u64 entry, bool free_on_zero, payload_u64* orig_pfn_out = nullptr)
+static bool PayloadMgmtEhReleaseCurrent(payload_u64 entry, bool free_on_zero, payload_u64* orig_pfn_out = nullptr, bool* freed_all_out = nullptr)
 {
     if (orig_pfn_out) *orig_pfn_out = 0;
+    if (freed_all_out) *freed_all_out = false;
     payload_u64 table = PayloadEhTableBase();
     payload_u64 bit = PayloadMgmtCurrentVcpuBit();
     if (!table || !entry || !bit || !PayloadEhTableLock(table))
@@ -253,6 +254,7 @@ static bool PayloadMgmtEhReleaseCurrent(payload_u64 entry, bool free_on_zero, pa
     PayloadEhTableUnlock(table);
 
     if (orig_pfn_out) *orig_pfn_out = orig_pfn;
+    if (freed_all_out) *freed_all_out = (after == 0);
     return was_active;
 }
 
@@ -355,44 +357,63 @@ static payload_u64 PayloadBridgeHandleEhRemoveAllByProcess(payload_guest_context
     payload_u64 process_cr3 = PayloadPmoReadProcessCr3(ctx->rcx);
     payload_u64 table = PayloadEhTableBase();
     payload_u64 bit = PayloadMgmtCurrentVcpuBit();
-    payload_u64 pfns[32] = {};
-    payload_u64 count = 0;
 
-    if (process_cr3 && table && bit && PayloadEhTableLock(table))
+    if (process_cr3 && table && bit)
     {
-        payload_u64 node = PayloadReadHostU64(table + g_cached_hv_diag.ept_hook_table_off_active_list_head);
-        for (payload_u64 i = 0;
-             i < g_cached_hv_diag.ept_hook_table_capacity && PayloadEhEntryInTable(table, node);
-             ++i)
+        // 分批收集并拆除（每批最多 32 个 PFN），避免超过 32 个 Hook 时截断遗漏。
+        for (payload_u64 round = 0; round < 32; ++round)
         {
-            payload_u64 next = PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_next);
-            if (PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_process_cr3) == process_cr3)
+            payload_u64 pfns[32] = {};
+            payload_u64 count = 0;
+            bool has_more = false;
+
+            if (!PayloadEhTableLock(table))
+                break;
+
+            payload_u64 node = PayloadReadHostU64(table + g_cached_hv_diag.ept_hook_table_off_active_list_head);
+            for (payload_u64 i = 0;
+                 i < g_cached_hv_diag.ept_hook_table_capacity && PayloadEhEntryInTable(table, node);
+                 ++i)
             {
-                payload_u64 active_field = node + g_cached_hv_diag.ept_hook_entry_off_per_vcpu_active_bitmap;
-                payload_u64 bitmap = PayloadReadHostU64(active_field);
-                if ((bitmap & bit) && count < RTL_NUMBER_OF(pfns))
+                payload_u64 next = PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_next);
+                if (PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_process_cr3) == process_cr3)
                 {
-                    payload_u64 orig_pfn = PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_orig_pfn);
-                    payload_u64 fake_pfn = PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_fake_pfn);
-                    pfns[count++] = orig_pfn;
-                    PayloadWriteHostU64(active_field, bitmap & ~bit);
-                    if (PayloadReadHostU64(active_field) == 0)
+                    payload_u64 active_field = node + g_cached_hv_diag.ept_hook_entry_off_per_vcpu_active_bitmap;
+                    payload_u64 bitmap = PayloadReadHostU64(active_field);
+                    if (bitmap & bit)
                     {
-                        PayloadEptClearNativePending(node, orig_pfn, fake_pfn);
-                        PayloadEhFreeEntryLocked(table, node);
+                        if (count < RTL_NUMBER_OF(pfns))
+                        {
+                            payload_u64 orig_pfn = PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_orig_pfn);
+                            payload_u64 fake_pfn = PayloadReadHostU64(node + g_cached_hv_diag.ept_hook_entry_off_fake_pfn);
+                            pfns[count++] = orig_pfn;
+                            PayloadWriteHostU64(active_field, bitmap & ~bit);
+                            if (PayloadReadHostU64(active_field) == 0)
+                            {
+                                PayloadEptClearNativePending(node, orig_pfn, fake_pfn);
+                                PayloadEhFreeEntryLocked(table, node);
+                            }
+                        }
+                        else
+                        {
+                            has_more = true;
+                        }
                     }
                 }
+                if (!next || next == node)
+                    break;
+                node = next;
             }
-            if (!next || next == node)
-                break;
-            node = next;
-        }
-        PayloadEhTableUnlock(table);
-    }
+            PayloadEhTableUnlock(table);
 
-    for (payload_u64 i = 0; i < count; ++i)
-        if (pfns[i])
-            PayloadMgmtNativeRemoveEptHookForVcpu(PayloadCurrentVcpuPtr(), pfns[i]);
+            for (payload_u64 i = 0; i < count; ++i)
+                if (pfns[i])
+                    PayloadMgmtNativeRemoveEptHookForVcpu(PayloadCurrentVcpuPtr(), pfns[i]);
+
+            if (!has_more || count == 0)
+                break;
+        }
+    }
     return PayloadBridgeCompleteHypercall(ctx, code, 1);
 }
 
@@ -684,17 +705,25 @@ static payload_u64 PayloadBridgeHandleVhRemove(payload_guest_context* ctx, paylo
     if (!slot)
         return PayloadBridgeCompleteHypercall(ctx, code, 0);
 
+    if (g_cached_hv_diag.vt_hook_slot_off_data_is_enable)
+        PayloadWriteHostU8(slot + g_cached_hv_diag.vt_hook_slot_off_data_is_enable, 0);
+
     payload_u64 target = PayloadReadHostU64(slot + g_cached_hv_diag.vt_hook_slot_off_data_address);
     payload_u64 process = g_cached_hv_diag.vt_hook_slot_off_data_process
         ? PayloadReadHostU64(slot + g_cached_hv_diag.vt_hook_slot_off_data_process)
         : ctx->rcx;
     payload_u64 entry = PayloadMgmtEhFindEntryByProcessVa(process, target);
     payload_u64 orig = 0;
-    bool was_active = entry ? PayloadMgmtEhReleaseCurrent(entry, true, &orig) : false;
+    bool freed_all = (entry == 0);
+    bool was_active = entry ? PayloadMgmtEhReleaseCurrent(entry, true, &orig, &freed_all) : false;
     if (was_active && orig)
         PayloadMgmtNativeRemoveEptHookForVcpu(PayloadCurrentVcpuPtr(), orig);
-    PayloadPmoFreeTrampoline(PayloadReadHostU64(slot + g_cached_hv_diag.vt_hook_slot_off_trampoline_va));
-    PayloadMgmtClearSlot(slot);
+    // 仅在全核均已摘除 EPT 后再释放跳板并清零槽位，防止其余核命中残留 VMCALL 崩溃。
+    if (freed_all)
+    {
+        PayloadPmoFreeTrampoline(PayloadReadHostU64(slot + g_cached_hv_diag.vt_hook_slot_off_trampoline_va));
+        PayloadMgmtClearSlot(slot);
+    }
     return PayloadBridgeCompleteHypercall(ctx, code, 1);
 }
 
@@ -744,19 +773,32 @@ static payload_u64 PayloadBridgeHandleVhUninit(payload_guest_context* ctx, paylo
 
 static payload_u64 PayloadMgmtFindBlank(payload_u64 start, payload_u64 max_scan, payload_u64 cr3)
 {
+    static constexpr payload_u64 kMaxBlankScanBytes = 0x100000ull;
+    if (!start || !max_scan)
+        return 0;
+    if (max_scan > kMaxBlankScanBytes)
+        max_scan = kMaxBlankScanBytes;
+    if (start + max_scan < start)
+        max_scan = (~0ull) - start;
+
     payload_u64 scanned = 0;
     if (!PayloadMgmtScratchLock())
         return 0;
     while (scanned < max_scan)
     {
         payload_u64 va = start + scanned;
+        if (va < start)
+            break;
         payload_u64 to_read = PayloadMinU64(PAGE_SIZE, max_scan - scanned);
         payload_u64 off = va & 0xFFFull;
         if (off + to_read > PAGE_SIZE)
             to_read = PAGE_SIZE - off;
         if (to_read < 4 || !PayloadPmoReadGuestBufferCr3(cr3, va, g_payload_mgmt_scratch, to_read))
         {
-            scanned += PAGE_SIZE - off;
+            payload_u64 step = PAGE_SIZE - off;
+            if (step > max_scan - scanned)
+                break;
+            scanned += step;
             continue;
         }
         for (payload_u64 i = 0; i + 3 < to_read; ++i)
@@ -778,11 +820,21 @@ static payload_u64 PayloadMgmtFindBlank(payload_u64 start, payload_u64 max_scan,
 
 static payload_u64 PayloadMgmtFindBlankPage(payload_u64 start, payload_u64 max_scan, payload_u64 cr3)
 {
+    static constexpr payload_u64 kMaxBlankScanBytes = 0x100000ull;
+    if (!start || !max_scan)
+        return 0;
+    if (max_scan > kMaxBlankScanBytes)
+        max_scan = kMaxBlankScanBytes;
+    if (start > (~0ull) - 0xFFFull || start + max_scan < start)
+        return 0;
+
     payload_u64 va = (start + 0xFFFull) & ~0xFFFull;
     payload_u64 end = start + max_scan;
+    if (va >= end)
+        return 0;
     if (!PayloadMgmtScratchLock())
         return 0;
-    while (va + PAGE_SIZE <= end)
+    while (va <= end - PAGE_SIZE)
     {
         if (PayloadPmoReadGuestBufferCr3(cr3, va, g_payload_mgmt_scratch, PAGE_SIZE))
         {
@@ -801,6 +853,8 @@ static payload_u64 PayloadMgmtFindBlankPage(payload_u64 start, payload_u64 max_s
                 return va;
             }
         }
+        if (va > (~0ull) - PAGE_SIZE)
+            break;
         va += PAGE_SIZE;
     }
     PayloadMgmtScratchUnlock();
@@ -831,7 +885,7 @@ static bool PayloadMgmtTrampPoolLock(payload_u64 pool)
 
 static void PayloadMgmtTrampPoolUnlock(payload_u64 pool)
 {
-    *(volatile LONG*)pool = 0;
+    _InterlockedExchange((volatile LONG*)pool, 0);
 }
 
 static payload_u64 PayloadBridgeHandleVhTrampAddPage(payload_guest_context* ctx, payload_u64 code)
@@ -854,13 +908,15 @@ static payload_u64 PayloadBridgeHandleVhTrampAddPage(payload_guest_context* ctx,
         PayloadMgmtTrampPoolUnlock(pool);
         return PayloadBridgeCompleteHypercall(ctx, code, ~0ull);
     }
+    // 先填完整页表记录 + 内存屏障，最后发布 count，防止并发读者观测到未初始化槽位。
     payload_u64 idx = count;
-        *(volatile unsigned int*)(pool + count_off) = count + 1;
     payload_u64 page_rec = pages_base + idx * PAYLOAD_TRAMP_PAGE_SIZE;
     PayloadWriteHostU64(page_rec + PAYLOAD_TRAMP_PAGE_OFF_GUEST_PAGE, ctx->r8);
     PayloadWriteHostU64(page_rec + PAYLOAD_TRAMP_PAGE_OFF_ORIG_PFN, ctx->rcx);
     PayloadWriteHostU64(page_rec + PAYLOAD_TRAMP_PAGE_OFF_EXEC_PFN, ctx->rdx);
     PayloadWriteHostU64(page_rec + PAYLOAD_TRAMP_PAGE_OFF_EXEC_HVA, ctx->r9);
+    _ReadWriteBarrier();
+    *(volatile unsigned int*)(pool + count_off) = count + 1;
     PayloadMgmtTrampPoolUnlock(pool);
 
     payload_u64 orig_pa = ctx->rcx << 12;
@@ -897,7 +953,6 @@ static payload_u64 PayloadBridgeHandleVhTrampAddSlot(payload_guest_context* ctx,
         ctx->rdx + ctx->r8 <= PAGE_SIZE)
     {
         payload_u64 slot = slots_base + (payload_u64)slot_count * PAYLOAD_TRAMP_SLOT_SIZE;
-        *(volatile unsigned int*)(pool + slot_count_off) = slot_count + 1;
         PayloadWriteHostU64(slot + PAYLOAD_TRAMP_SLOT_OFF_TRAMP_VA, 0);
         PayloadWriteHostU64(slot + PAYLOAD_TRAMP_SLOT_OFF_BP_RIP, 0);
         PayloadWriteHostU64(slot + PAYLOAD_TRAMP_SLOT_OFF_TARGET_RESUME, 0);
@@ -905,6 +960,8 @@ static payload_u64 PayloadBridgeHandleVhTrampAddSlot(payload_guest_context* ctx,
         *(volatile unsigned short*)(slot + 0x1Aull) = (unsigned short)ctx->rdx;
         PayloadWriteHostU8(slot + 0x1Cull, (unsigned char)ctx->r8);
         PayloadWriteHostU8(slot + PAYLOAD_TRAMP_SLOT_OFF_OCCUPIED, 0);
+        _ReadWriteBarrier();
+        *(volatile unsigned int*)(pool + slot_count_off) = slot_count + 1;
         ok = true;
     }
     PayloadMgmtTrampPoolUnlock(pool);

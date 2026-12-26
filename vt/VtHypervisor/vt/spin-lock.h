@@ -4,10 +4,11 @@
 
 namespace hv {
 
-// minimalistic 自旋锁 class
+// Ring -1 轻量自旋锁（严禁跨 Ring 0 / Ring -1 共享同一自旋锁以防同核/AB-BA 死锁；
+// Ring -1 统一锁序：slot_lock -> event_lock，持锁期间严禁访问 Guest 页表或跨核等待）。
 struct spin_lock {
   void initialize() {
-    lock = 0;
+    _InterlockedExchange(&lock, 0);
   }
 
   void acquire() {
@@ -16,7 +17,7 @@ struct spin_lock {
   }
 
   void release() {
-    lock = 0;
+    _InterlockedExchange(&lock, 0);
   }
 
   volatile long lock;

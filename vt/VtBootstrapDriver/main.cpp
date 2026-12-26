@@ -2391,6 +2391,26 @@ static bool mapdriver_audit_payload_arena(const char *phase, PVOID expected_base
 }
 
 static volatile LONG g_mapdriver_lifecycle_busy = 0;
+static FAST_MUTEX g_ioctl_state_lock;
+static volatile LONG g_ioctl_state_lock_ready = 0;
+
+static bool mapdriver_is_state_mutating_ioctl(ULONG code)
+{
+    switch (code) {
+    case MAPCTL_IOCTL_HANDOFF:
+    case MAPCTL_IOCTL_HANDOFF_DROPCTL:
+    case MAPCTL_IOCTL_FORCE_PAYLOAD:
+    case MAPCTL_IOCTL_CLEAN_RUNTIME:
+    case MAPCTL_IOCTL_CUTOVER:
+    case MAPCTL_IOCTL_RELEASE_LEGACY_IMAGE:
+    case MAPCTL_IOCTL_LEGACY_DETACH:
+    case MAPCTL_IOCTL_FULL_UNLOAD:
+    case MAPCTL_IOCTL_LOAD_MACHENIKE:
+        return true;
+    default:
+        return false;
+    }
+}
 
 struct mapdriver_lifecycle_guard
 {
@@ -2584,7 +2604,7 @@ static bool mapdriver_install_resident_bootstrap_unload()
     }
 
     mapdriver_fill_migration_check(check);
-    amd = (check->diag.flags & 2ull) != 0;
+    amd = (check->diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0;
     if (amd) {
         payload_u64 ack = 0;
         __try {
@@ -4943,7 +4963,7 @@ static void mapdriver_free_test_image_control(mapctl_free_test *req)
     if (count > 64)
         count = 64;
     req->vcpu_requested = count;
-    bool const amd_resident = (diag.flags & 2ull) != 0;
+    bool const amd_resident = (diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0;
 
     if (amd_resident) {
         payload_u64 ack = 0;
@@ -5649,7 +5669,7 @@ static bool mapdriver_onekey_wait_pre_switch_ready(ULONG timeout_ms, ULONG step_
         // AMD SVM resumes #VMEXIT after VMRUN in the fixed assembly loop and
         // has no VMCS HOST_RIP field. Do not treat an absent HOST_RIP as a
         // transient condition, and never enter the Intel migration path.
-        if (last && (last->diag.flags & 2ull) != 0 && last->diag.vmcs_host_rip == 0) {
+        if (last && (last->diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0 && last->diag.vmcs_host_rip == 0) {
             LOG_DEBUG(_XOR_("[VtBootstrap] onekey pre-switch blocked backend=AMD-SVM reason=no-host-rip flags=0x%llX result=0x%llX rsp=0x%llX vcpu=%llu\n"),
                       last->flags, last->result, last->diag.vmcs_host_rsp, last->diag.vcpu_count);
             return false;
@@ -5695,7 +5715,7 @@ static bool mapdriver_configure_resident_modes()
 
 static bool mapdriver_amd_svm_resident_ready(const mapctl_migration_check *last)
 {
-    if (!last || (last->diag.flags & 2ull) == 0 || last->diag.vmcs_host_rip != 0) {
+    if (!last || (last->diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) == 0 || last->diag.vmcs_host_rip != 0) {
         return false;
     }
 
@@ -5726,7 +5746,7 @@ static bool mapdriver_verify_amd_resident_migration(const mapctl_migration_check
     payload_u64 const copied = mapdriver_get_resident_hv_diag(&diag);
     payload_status ps = {};
     bool const payload_ok = mapdriver_query_payload_status(&ps) && mapdriver_payload_barrier_ready(&ps);
-    bool const diag_ok = mapdriver_hv_diag_valid(diag, copied) && (diag.flags & 2ull) != 0 && diag.vcpu_count != 0 && diag.vcpu_count == pre.diag.vcpu_count &&
+    bool const diag_ok = mapdriver_hv_diag_valid(diag, copied) && (diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0 && diag.vcpu_count != 0 && diag.vcpu_count == pre.diag.vcpu_count &&
                          diag.vcpu_off_svm_resident_loop != 0 && diag.vcpu_off_svm_resident_ack != 0 && diag.ghv != 0 && diag.ghv_size >= PAGE_SIZE &&
                          diag.vmcs_host_rip == 0;
 
@@ -6105,7 +6125,7 @@ static bool mapdriver_onekey_execute(PDRIVER_OBJECT DriverObject)
 #else
     mapctl_migration_check pre = {};
     bool ok = mapdriver_onekey_wait_pre_switch_ready(10000, 50, &pre);
-    if (!ok && (pre.diag.flags & 2ull) != 0 && pre.diag.vmcs_host_rip == 0) {
+    if (!ok && (pre.diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0 && pre.diag.vmcs_host_rip == 0) {
         ok = mapdriver_run_amd_onekey_load(DriverObject, pre);
         LOG_DEBUG(_XOR_("[VtBootstrap] onekey AMD resident transfer ok=%d retain_test=%d host_rip=0\n"), (int)ok,
                   VT_AMD_RELEASE_LEGACY_IMAGE_AFTER_HANDOFF ? 0 : 1);
@@ -6223,6 +6243,15 @@ static NTSTATUS mapdriver_ctl_device_control(PDEVICE_OBJECT DeviceObject, PIRP I
         LOG_DEBUG(_XOR_("[VtBootstrap] IOCTL enter code=0x%08X in=%lu out=%lu\n"), code, in_len, out_len);
     }
 
+    // 状态变更类 IOCTL 统一串行化（显式加解锁，兼容同函数内 __try/__except，避免 C2712）
+    bool state_locked = false;
+    if (mapdriver_is_state_mutating_ioctl(code) &&
+        InterlockedCompareExchange(&g_ioctl_state_lock_ready, 0, 0) != 0 &&
+        KeGetCurrentIrql() <= APC_LEVEL) {
+        ExAcquireFastMutex(&g_ioctl_state_lock);
+        state_locked = true;
+    }
+
     switch (code) {
     case MAPCTL_IOCTL_STATUS:
         if (buffer && out_len >= sizeof(payload_u64)) {
@@ -6331,34 +6360,42 @@ static NTSTATUS mapdriver_ctl_device_control(PDEVICE_OBJECT DeviceObject, PIRP I
             LOG_DEBUG(_XOR_("[VtBootstrap] handoff dropctl hide data-arena leave\n"));
 #endif
             // Verify all configured payload ranges before deleting the only
-            // control device.  Without this check a partial PFN operation was
-            // indistinguishable from a complete resident hide in the logs.
-            mapctl_memcheck hide_check = {};
-            hide_check.flags = MAPCTL_MEMCHECK_FLAG_ALL | MAPCTL_MEMCHECK_FLAG_ALLOW_IMAGE_DUAL_VIEW;
-            mapdriver_memcheck_control_complete(&hide_check);
-            bool const dual_view_metrics_ok = hide_check.visible_pages == hide_check.image_visible &&
-                                              hide_check.image_visible == g_payload_text_dual_view_pages && hide_check.direct_visible == 0 &&
-                                              hide_check.arena_visible == 0 && hide_check.arena_full_visible == 0 && hide_check.stack_visible == 0 &&
-                                              hide_check.pool_visible == 0;
-            bool const hide_ok = hide_check.result == PAYLOAD_RESULT_OK && hide_check.done != 0 && hide_check.checked_pages != 0 &&
-                                 hide_check.hidden_pages + hide_check.visible_pages == hide_check.checked_pages && dual_view_metrics_ok &&
-                                 hide_check.unknown_pages == 0 && hide_check.translate_fail == 0 && hide_check.verify_fail == 0;
+            // control device. Allocate mapctl_memcheck (8.8 KiB) on nonpaged heap
+            // to keep default IOCTL stack frame bounded (ADR-0062 / ADR-0105).
+            auto hide_check = reinterpret_cast<mapctl_memcheck *>(mapdriver_alloc_scratch_buffer(sizeof(mapctl_memcheck)));
+            if (!hide_check) {
+                LOG_DEBUG(_XOR_("[VtBootstrap] [-] Handoff dropctl aborted: hide_check scratch allocation failed\n"));
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                delete_control_after_complete = false;
+                break;
+            }
+            hide_check->flags = MAPCTL_MEMCHECK_FLAG_ALL | MAPCTL_MEMCHECK_FLAG_ALLOW_IMAGE_DUAL_VIEW;
+            mapdriver_memcheck_control_complete(hide_check);
+            bool const dual_view_metrics_ok = hide_check->visible_pages == hide_check->image_visible &&
+                                              hide_check->image_visible == g_payload_text_dual_view_pages && hide_check->direct_visible == 0 &&
+                                              hide_check->arena_visible == 0 && hide_check->arena_full_visible == 0 && hide_check->stack_visible == 0 &&
+                                              hide_check->pool_visible == 0;
+            bool const hide_ok = hide_check->result == PAYLOAD_RESULT_OK && hide_check->done != 0 && hide_check->checked_pages != 0 &&
+                                 hide_check->hidden_pages + hide_check->visible_pages == hide_check->checked_pages && dual_view_metrics_ok &&
+                                 hide_check->unknown_pages == 0 && hide_check->translate_fail == 0 && hide_check->verify_fail == 0;
             if (hide_ok) {
-                LOG_DEBUG(_XOR_("[VtBootstrap] [+] Resident hide verification passed: checked=%llu pages, all hidden\n"), hide_check.checked_pages);
+                LOG_DEBUG(_XOR_("[VtBootstrap] [+] Resident hide verification passed: checked=%llu pages, all hidden\n"), hide_check->checked_pages);
+                mapdriver_free_scratch_buffer(reinterpret_cast<PUCHAR>(hide_check), sizeof(*hide_check));
             } else {
                 const char *szErr = "UNKNOWN_ERROR";
-                if (hide_check.result == 0xC000000D)
+                if (hide_check->result == 0xC000000D)
                     szErr = "STATUS_INVALID_PARAMETER";
-                else if (hide_check.result == 0xC0000001)
+                else if (hide_check->result == 0xC0000001)
                     szErr = "STATUS_UNSUCCESSFUL";
-                else if (hide_check.result == 0xC0000008)
+                else if (hide_check->result == 0xC0000008)
                     szErr = "STATUS_INVALID_HANDLE";
 
-                LOG_DEBUG(_XOR_("[VtBootstrap] [-] Resident hide verification failed: %s (result: 0x%llX)\n"), szErr, hide_check.result);
+                LOG_DEBUG(_XOR_("[VtBootstrap] [-] Resident hide verification failed: %s (result: 0x%llX)\n"), szErr, hide_check->result);
                 LOG_DEBUG(_XOR_("[VtBootstrap]   \\-- Metrics: checked=%llu (hidden=%llu, visible=%llu, unknown=%llu, trans_fail=%llu, verify_fail=%llu)\n"),
-                          hide_check.checked_pages, hide_check.hidden_pages, hide_check.visible_pages, hide_check.unknown_pages, hide_check.translate_fail,
-                          hide_check.verify_fail);
+                          hide_check->checked_pages, hide_check->hidden_pages, hide_check->visible_pages, hide_check->unknown_pages,
+                          hide_check->translate_fail, hide_check->verify_fail);
                 LOG_DEBUG(_XOR_("[VtBootstrap] [!] Handoff dropctl aborted: control device preserved for debugging\n"));
+                mapdriver_free_scratch_buffer(reinterpret_cast<PUCHAR>(hide_check), sizeof(*hide_check));
                 delete_control_after_complete = false;
                 break;
             }
@@ -6659,6 +6696,9 @@ static NTSTATUS mapdriver_ctl_device_control(PDEVICE_OBJECT DeviceObject, PIRP I
         break;
     }
 
+    if (state_locked)
+        ExReleaseFastMutex(&g_ioctl_state_lock);
+
     if (code != MAPCTL_IOCTL_STATUS && code != MAPCTL_IOCTL_MIGRATE_CHECK) {
         LOG_DEBUG(_XOR_("[VtBootstrap] IOCTL leave code=0x%08X status=0x%08X info=0x%llX del_ctl=%d\n"), code, status, (ULONGLONG)information,
                   (int)delete_control_after_complete);
@@ -6674,15 +6714,17 @@ static NTSTATUS mapdriver_ctl_device_control(PDEVICE_OBJECT DeviceObject, PIRP I
 
 static void mapdriver_delete_control_device()
 {
-    if (g_control_symlink.Buffer)
-        IoDeleteSymbolicLink(&g_control_symlink);
+    PDEVICE_OBJECT dev = reinterpret_cast<PDEVICE_OBJECT>(
+        InterlockedExchangePointer(reinterpret_cast<PVOID *>(&g_control_device), nullptr));
+    if (!dev)
+        return;
 
-    if (g_control_device) {
-        IoDeleteDevice(g_control_device);
-        g_control_device = nullptr;
+    if (g_control_symlink.Buffer) {
+        IoDeleteSymbolicLink(&g_control_symlink);
+        RtlZeroMemory(&g_control_symlink, sizeof(g_control_symlink));
     }
 
-    RtlZeroMemory(&g_control_symlink, sizeof(g_control_symlink));
+    IoDeleteDevice(dev);
 }
 
 static void mapdriver_reclaim_orphaned_control_device(PDRIVER_OBJECT CurrentDriver, PUNICODE_STRING DevName, PUNICODE_STRING SymlinkName)
@@ -6772,6 +6814,8 @@ __declspec(noinline) static NTSTATUS mapdriver_driver_main_body(PDRIVER_OBJECT D
               (ULONG)g_yvt.ntosInfo.imageSize, MmAllocateIndependentPages, MmFreeIndependentPages, MmSetPageProtection);
 
     if (DriverObject) {
+        ExInitializeFastMutex(&g_ioctl_state_lock);
+        InterlockedExchange(&g_ioctl_state_lock_ready, 1);
         g_host_driver_object = DriverObject;
         DriverObject->DriverUnload = unload_driver;
 #if !VT_BOOT_AUTO_ONEKEY_LOAD || VT_BOOT_KEEP_CONTROL_DEVICE
@@ -6869,6 +6913,23 @@ __declspec(noinline) static NTSTATUS mapdriver_driver_main_body(PDRIVER_OBJECT D
             mapdriver_save_testdriver_image_base();
             mapdriver_apply_testdriver_hide_lock();
             bool payload_ok = mapdriver_load_resident_payload_expanded();
+            if (!payload_ok) {
+                LOG_DEBUG(_XOR_("[VtBootstrap] Resident payload load failed; rolling back active HV\n"));
+                mapctl_full_unload rollback = {};
+                rollback.magic = MAPCTL_FULL_UNLOAD_MAGIC;
+                rollback.size = sizeof(rollback);
+                rollback.arm = MAPCTL_FULL_UNLOAD_ARM;
+                rollback.flags = 0;
+                __try {
+                    mapdriver_full_unload_runtime(&rollback);
+                }
+                __except (EXCEPTION_EXECUTE_HANDLER) {
+                    mapdriver_unload_common(DriverObject, false);
+                }
+                if (rollback.result != PAYLOAD_RESULT_OK)
+                    mapdriver_unload_common(DriverObject, false);
+                final_status = STATUS_UNSUCCESSFUL;
+            }
 #if VT_BOOT_AUTO_LOAD_MACHENIKE_ON_BOOT
             if (payload_ok) {
                 bool machenike_ok = mapdriver_load_machenike(DriverObject, RegistryPath, FALSE);
@@ -6894,7 +6955,7 @@ __declspec(noinline) static NTSTATUS mapdriver_driver_main_body(PDRIVER_OBJECT D
                 mapdriver_unload_common(DriverObject, true);
             }
 #endif
-            if (NT_SUCCESS(final_status) || final_status == STATUS_UNSUCCESSFUL) {
+            if (payload_ok && (NT_SUCCESS(final_status) || final_status == STATUS_UNSUCCESSFUL)) {
 #if VT_BOOT_AUTO_ONEKEY_LOAD && !VT_BOOT_USE_THREAD && VT_BOOT_AUTO_ONEKEY_RETURN_FAILURE
                 final_status = STATUS_UNSUCCESSFUL;
 #else

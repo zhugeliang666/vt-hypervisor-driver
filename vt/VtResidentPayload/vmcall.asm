@@ -744,7 +744,7 @@ payload_bridge_skip_panic_landing_record:
     test rax, rax
     jz payload_bridge_forward_old
     cmp rax, 2
-    je payload_bridge_dispatch_done
+    je payload_bridge_restore_context
     xor eax, eax
     jmp payload_bridge_dispatch_done
 
@@ -800,12 +800,13 @@ payload_bridge_no_target:
     test rax, rax
     jz payload_bridge_dispatch_done
     cmp rax, 2
-    je payload_bridge_dispatch_done
+    je payload_bridge_restore_context
     xor eax, eax
+    jmp payload_bridge_dispatch_done
 
 payload_bridge_panic_landing:
-    mov rax, 1
-    jmp payload_bridge_dispatch_done
+    xor eax, eax
+    jmp payload_bridge_restore_context
 
 payload_bridge_dispatch_done:
     mov rbx, rax
@@ -877,6 +878,10 @@ payload_bridge_restore_context:
     jnz payload_bridge_stop_virtualization
 
     vmresume
+
+payload_bridge_vmresume_failed:
+    cli
+    ud2
 
 payload_bridge_stop_virtualization:
     push rax

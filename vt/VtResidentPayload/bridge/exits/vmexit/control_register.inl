@@ -387,8 +387,10 @@ static payload_u64 PayloadBridgeHandleMovCr(payload_guest_context* ctx)
         {
             return PayloadBridgeCrForward(PAYLOAD_CR_REASON_VMREAD_FAIL, ctx);
         }
-        shadow = (shadow & ~0xFull) | source;
-        real = (real & ~0xFull) | source;
+        payload_u64 const shadow_pe = shadow & 1ull;
+        payload_u64 const real_pe = real & 1ull;
+        shadow = (shadow & ~0xFull) | (source | shadow_pe);
+        real = (real & ~0xFull) | (source | real_pe | 1ull);
         if (!PayloadVmwrite(PAYLOAD_VMCS_CTRL_CR0_READ_SHADOW, shadow) ||
             !PayloadVmwrite(PAYLOAD_VMCS_GUEST_CR0, real))
         {

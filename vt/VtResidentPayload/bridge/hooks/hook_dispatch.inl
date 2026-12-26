@@ -392,14 +392,12 @@ static payload_u64 PayloadBridgeProbeHookDispatch(payload_guest_context* ctx, pa
     if (legacy_info.type)
     {
         PayloadDbgEventPushHook(ctx, &legacy_info, rip);
-        // This diagnostic stage owns only the PMO draw path.  Keep all other
-        // already-installed legacy hooks in TestDriver so "no hook 安装" also
-        // means no extra resident hook handler surface.
-        return 0;
-
+#if !VT_DIRECT_SLOT_CLAIM_ALL
         payload_u64 handled = PayloadBridgeHandleResidentHook(ctx, &match, &legacy_info);
         if (handled)
             return handled;
+#endif
+        return 0;
     }
 
     if (g_payload_hook_mode == PAYLOAD_HOOK_MODE_PASSTHROUGH &&

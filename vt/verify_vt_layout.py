@@ -116,6 +116,37 @@ require(loader_header.index(build_path_token) < loader_header.index(compat_path_
 require("RemoveLegacyBootstrapAliases" in bootstrap_project,
         "bootstrap build removes stale root aliases")
 
+# Shared ABI SSOT and diag version/flags regression gates
+abi_header = text(VT / "common" / "vt_abi.h")
+require(macro_number(abi_header, "MAPCTL_HV_DIAG_LAYOUT_VERSION") == 27,
+        "vt_abi.h defines MAPCTL_HV_DIAG_LAYOUT_VERSION == 27")
+require("MAPCTL_HV_DIAG_FLAG_INTEL_VMX" in abi_header and
+        "MAPCTL_HV_DIAG_FLAG_AMD_SVM" in abi_header and
+        "MAPCTL_HV_DIAG_FLAG_PAYLOAD_SUPPLIED" in abi_header,
+        "vt_abi.h defines distinct diag flag bits")
+
+intel_hc = text(VT / "VtHypervisor" / "vt" / "hypercalls.cpp")
+amd_svm_exit = text(VT / "VtHypervisor" / "amd" / "svm-exit.cpp")
+resident_cmds = text(VT / "VtResidentPayload" / "bridge" / "hypercall" / "resident_commands.inl")
+require("record.version = MAPCTL_HV_DIAG_LAYOUT_VERSION;" in intel_hc,
+        "Intel get_resident_hv_diag uses MAPCTL_HV_DIAG_LAYOUT_VERSION")
+require("record.version = MAPCTL_HV_DIAG_LAYOUT_VERSION;" in amd_svm_exit,
+        "AMD get_resident_hv_diag uses MAPCTL_HV_DIAG_LAYOUT_VERSION")
+require("diag.flags |= 0x2ull" not in resident_cmds,
+        "resident_commands.inl no longer collides with AMD flag bit 1")
+require("check.diag.flags == 2" not in loader_header,
+        "loader/vt_loader.h uses bitmask instead of exact == 2 for AMD diag flag")
+for proj_rel in (
+    "VtHypervisor/VtHypervisor.vcxproj",
+    "VtResidentPayload/VtResidentPayload.vcxproj",
+    "VtBootstrapDriver/VtBootstrapDriver.vcxproj",
+):
+    proj_text = text(VT / proj_rel)
+    require("TurnOffAllWarnings" not in proj_text and "/we4706" in proj_text and "/we4715" in proj_text,
+            f"{proj_rel} enables warning gate (/we4706 /we4715)")
+require("business_backup" not in text(VT / "VtResidentPayload" / "payload_bridge.inl"),
+        "payload_bridge.inl no longer includes archived business_backup")
+
 outputs = {
     "VtHypervisor": ROOT / "bin" / "vt" / "VtHypervisor.sys",
     "VtResidentPayload": ROOT / "bin" / "vt" / "VtResidentPayload.sys",

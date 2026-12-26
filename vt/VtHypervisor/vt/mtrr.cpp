@@ -6,8 +6,26 @@
 
 namespace hv {
 #pragma code_seg(".vm")
-#define PAGE_SIZE 0x1024
+#define PAGE_SIZE 0x1000
 #define PAGE_2M_SIZE 0x200000
+
+	   static uint8_t mtrr_type_rank(uint8_t const t)
+	   {
+	       switch (t)
+	       {
+	       case MEMORY_TYPE_UNCACHEABLE:     return 0;
+	       case MEMORY_TYPE_WRITE_COMBINING: return 1;
+	       case MEMORY_TYPE_WRITE_THROUGH:   return 2;
+	       case MEMORY_TYPE_WRITE_PROTECTED: return 3;
+	       case MEMORY_TYPE_WRITE_BACK:      return 4;
+	       default:                          return 0;
+	       }
+	   }
+
+	   static uint8_t mtrr_more_conservative(uint8_t const a, uint8_t const b)
+	   {
+	       return (mtrr_type_rank(a) <= mtrr_type_rank(b)) ? a : b;
+	   }
 
 	   void read_mtrr_data(vcpu_ept_data &ept)
 	   {
@@ -16,6 +34,7 @@ namespace hv {
 	       mtrrs->def_type.flags = __readmsr(IA32_MTRR_DEF_TYPE);
 	       mtrrs->mtrr_range_count = 0;
 
+	       constexpr uint32_t kMaxMtrrRanges = static_cast<uint32_t>(sizeof(mtrrs->mtrr_range) / sizeof(mtrrs->mtrr_range[0]));
 
 	       if (!mtrrs->def_type.mtrr_enable)
 	       {
@@ -27,8 +46,6 @@ namespace hv {
 
 	       mtrrs->default_memory_type = mtrrs->def_type.default_memory_type;
 
-
-	       int32_t number_of_bits_in_mask = 0;
 	       ia32_mtrr_physbase_register current_phys_base;
 	       ia32_mtrr_physmask_register current_phys_mask;
 
@@ -36,15 +53,18 @@ namespace hv {
 	       {
 	           current_phys_base.flags = __readmsr(IA32_SMRR_PHYSBASE);
 	           current_phys_mask.flags = __readmsr(IA32_SMRR_PHYSMASK);
-	           if (current_phys_mask.valid && current_phys_base.type != mtrrs->default_memory_type)
+	           if (current_phys_mask.valid && current_phys_base.type != mtrrs->default_memory_type &&
+	               mtrrs->mtrr_range_count < kMaxMtrrRanges)
 	           {
-	               auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
-	               descriptor->physical_base_address = current_phys_base.page_frame_number << 12;
-	               descriptor->fixed_range = false;
 	               unsigned long bits_in_mask = 0;
-	               _BitScanForward64(&bits_in_mask, current_phys_mask.page_frame_number << 12);
-	               descriptor->memory_type = current_phys_base.type;  
-	               descriptor->physical_end_address = descriptor->physical_base_address + ((1ULL << bits_in_mask) - 1ULL);
+	               if (_BitScanForward64(&bits_in_mask, current_phys_mask.page_frame_number << 12))
+	               {
+	                   auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
+	                   descriptor->physical_base_address = current_phys_base.page_frame_number << 12;
+	                   descriptor->fixed_range = false;
+	                   descriptor->memory_type = current_phys_base.type;
+	                   descriptor->physical_end_address = descriptor->physical_base_address + ((1ULL << bits_in_mask) - 1ULL);
+	               }
 	           }
 	       }
 
@@ -68,7 +88,7 @@ namespace hv {
 
 	           IA32_MTRR_FIXED_RANGE_TYPE k64_types = { (int64_t)__readmsr(IA32_MTRR_FIX64K_00000) };
 
-	           for (int32_t i = 0; i < 8; i++)
+	           for (int32_t i = 0; i < 8 && mtrrs->mtrr_range_count < kMaxMtrrRanges; i++)
 	           {
 	               auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
 	               descriptor->physical_base_address = k64_base + (k64_size * i);
@@ -83,7 +103,7 @@ namespace hv {
 	           {
 	               IA32_MTRR_FIXED_RANGE_TYPE k16_types = { (int64_t)__readmsr(IA32_MTRR_FIX16K_80000 + i) };
 
-	   			for (int32_t j = 0;j < 8;j++)
+	   			for (int32_t j = 0; j < 8 && mtrrs->mtrr_range_count < kMaxMtrrRanges; j++)
 	   			{
 	                  
 	                   auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
@@ -100,12 +120,12 @@ namespace hv {
 	           {
 	               IA32_MTRR_FIXED_RANGE_TYPE k4_types = { (int64_t)__readmsr(IA32_MTRR_FIX4K_C0000 + i) };
 
-	               for (int32_t j = 0; j < 8; j++)
+	               for (int32_t j = 0; j < 8 && mtrrs->mtrr_range_count < kMaxMtrrRanges; j++)
 	               {
 	                  
 	                   auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
 	                   descriptor->physical_base_address = k4_base + (k4_size * j ) + (k4_size * i * 8);
-	                   descriptor->physical_end_address = k4_base + (k4_size * j ) + +(k4_size * i * 8) + (k4_size - 1);
+	                   descriptor->physical_end_address = k4_base + (k4_size * j ) + (k4_size * i * 8) + (k4_size - 1);
 	                   descriptor->fixed_range = true;
 	                   descriptor->memory_type = k4_types.types[j];
 	               }
@@ -114,7 +134,7 @@ namespace hv {
 	       }
 
 
-	       for (uint32_t i = 0; i < mtrrs->cap.variable_range_count; ++i)
+	       for (uint32_t i = 0; i < mtrrs->cap.variable_range_count && mtrrs->mtrr_range_count < kMaxMtrrRanges; ++i)
 	       {
 
 
@@ -124,13 +144,15 @@ namespace hv {
 
 	           if (current_phys_mask.valid && current_phys_base.type != mtrrs->default_memory_type)
 	           {
-	               auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
-	               descriptor->physical_base_address = current_phys_base.page_frame_number << 12;
 	               unsigned long bits_in_mask = 0;
-	               _BitScanForward64(&bits_in_mask, current_phys_mask.page_frame_number << 12);
-	               descriptor->physical_end_address = descriptor->physical_base_address + +((1ULL << bits_in_mask) - 1ULL);
-	               descriptor->fixed_range = false;
-	               descriptor->memory_type = current_phys_base.type;
+	               if (_BitScanForward64(&bits_in_mask, current_phys_mask.page_frame_number << 12))
+	               {
+	                   auto descriptor = &mtrrs->mtrr_range[mtrrs->mtrr_range_count++];
+	                   descriptor->physical_base_address = current_phys_base.page_frame_number << 12;
+	                   descriptor->physical_end_address = descriptor->physical_base_address + ((1ULL << bits_in_mask) - 1ULL);
+	                   descriptor->fixed_range = false;
+	                   descriptor->memory_type = current_phys_base.type;
+	               }
 	           }
 
 	       }
@@ -139,30 +161,44 @@ namespace hv {
 	   // calculate the MTRR memory type for a single page
 	   uint8_t calc_mtrr_mem_type(mtrr_data const& mtrrs, uint64_t const pfn, bool is_large_paga)
 	   {
-	       uint64_t start = is_large_paga ? pfn * PAGE_2M_SIZE : pfn * PAGE_SIZE;
-	       uint64_t end = is_large_paga ? start + (PAGE_2M_SIZE - 1) : (start + PAGE_SIZE - 1);
+	       uint64_t const start = is_large_paga ? pfn * PAGE_2M_SIZE : pfn * PAGE_SIZE;
+	       uint64_t const end = is_large_paga ? start + (PAGE_2M_SIZE - 1) : (start + PAGE_SIZE - 1);
 
+	       bool matched_any = false;
+	       bool fully_covered = false;
+	       uint8_t curr_mem_type = static_cast<uint8_t>(mtrrs.default_memory_type);
 
-	       uint64_t curr_mem_type = mtrrs.default_memory_type;
-
-	       for (int32_t i = 0; i < mtrrs.mtrr_range_count; i++)
+	       for (uint32_t i = 0; i < mtrrs.mtrr_range_count; i++)
 	       {
-	           auto memory_range = &mtrrs.mtrr_range[i];
+	           auto const memory_range = &mtrrs.mtrr_range[i];
+	           if (end < memory_range->physical_base_address || start > memory_range->physical_end_address)
+	               continue;
+
+	           uint8_t const range_type = static_cast<uint8_t>(memory_range->memory_type);
+	           if (memory_range->fixed_range)
+	           {
+	               if (start >= memory_range->physical_base_address && end <= memory_range->physical_end_address)
+	                   return range_type;
+	               curr_mem_type = matched_any ? mtrr_more_conservative(curr_mem_type, range_type) : range_type;
+	               matched_any = true;
+	               continue;
+	           }
 
 	           if (start >= memory_range->physical_base_address && end <= memory_range->physical_end_address)
-	           {
+	               fully_covered = true;
 
-	               curr_mem_type = mtrrs.mtrr_range[i].memory_type;
+	           curr_mem_type = matched_any ? mtrr_more_conservative(curr_mem_type, range_type) : range_type;
+	           matched_any = true;
 
-	               if (memory_range->fixed_range) break;
-
-	               if (memory_range->memory_type == MEMORY_TYPE_UNCACHEABLE)
-	                   break;
-
-	              
-
-	           }
+	           if (curr_mem_type == MEMORY_TYPE_UNCACHEABLE)
+	               return MEMORY_TYPE_UNCACHEABLE;
 	       }
+
+	       if (!matched_any)
+	           return static_cast<uint8_t>(mtrrs.default_memory_type);
+
+	       if (!fully_covered)
+	           curr_mem_type = mtrr_more_conservative(curr_mem_type, static_cast<uint8_t>(mtrrs.default_memory_type));
 
 	       return curr_mem_type;
 	   }

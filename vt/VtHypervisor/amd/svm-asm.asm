@@ -145,6 +145,7 @@ extern svm_handle_vmexit_c : proc
 extern svm_prepare_stop_c : proc
 extern svm_take_resident_loop_c : proc
 extern svm_ack_resident_loop_c : proc
+extern svm_switch_host_rsp_if_pending_c : proc
 extern KeBugCheckEx : proc
 
 ; void __cdecl hv_bugcheck_on_stack_asm(
@@ -297,6 +298,19 @@ svm_vmexit_dispatch:
   add rsp, 28h
   movzx eax, al
   mov qword ptr [rsp + SVM_FRAME_STOP], rax
+
+  ; 若 hypercall_set_host_rsp 已写入新的 host_rsp_next，安全迁移本帧至新 Host 栈
+  cmp qword ptr [rsp + SVM_FRAME_STOP], 0
+  jne short svm_skip_host_rsp_switch
+  mov rcx, qword ptr [rsp + SVM_FRAME_CPU]
+  mov rdx, rsp
+  sub rsp, 28h
+  call svm_switch_host_rsp_if_pending_c
+  add rsp, 28h
+  test rax, rax
+  jz short svm_skip_host_rsp_switch
+  mov rsp, rax
+svm_skip_host_rsp_switch:
 
   movaps xmm0, guest_context.$xmm0[rsp + SVM_FRAME_CONTEXT]
   movaps xmm1, guest_context.$xmm1[rsp + SVM_FRAME_CONTEXT]

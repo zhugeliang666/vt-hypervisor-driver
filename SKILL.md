@@ -63,7 +63,7 @@ msbuild E:\Project\kernel\vt-hypervisor-driver\vt-hypervisor-driver.vcxproj /p:C
 
 ### 2. VT 打包与布局校验工具
 - `python vt\pack_embedded_vt.py`：将 `VtHypervisor`、`VtResidentPayload` 等编译产物 XPRESS 压缩打包内嵌至 `VtBootstrapDriver`（`ADR-0051`）。
-- `python vt\verify_vt_layout.py`：修改任何 VT 模块或诊断结构体后**强制运行**，校验 `resident_hv_diag_record` (`0x640` 字节) 等 ABI 强断言（`ADR-0061`）。
+- `python vt\verify_vt_layout.py`：修改任何 VT 模块或诊断结构体后**强制运行**，校验共享 ABI 头文件 [`vt/common/vt_abi.h`](vt/common/vt_abi.h)（`MAPCTL_HV_DIAG_LAYOUT_VERSION == 27`、`resident_hv_diag_record` `0x650` 字节与三组正交 `diag.flags`）、三份 VT `.vcxproj` 警告门禁（`/W3 /we4706 /we4715 /we4700 /we4701`）、三合一内嵌映像 SHA-256 与体积一致及 `business_backup` 零反向包含（`ADR-0061` / `ADR-0200`）。
 
 ### 3. `CSignTool.exe` 签名与产物说明
 `vt-hypervisor-driver.vcxproj` 与 `VtBootstrapDriver.vcxproj` 在 `AfterTargets="Build"` 中**直接调用** `E:\Program_Tools\signTool\bin\CSignTool.exe`（与全局 `E:\Project\Directory.Build.targets` 自动签名入口并存；`VtBootstrapDriver.vcxproj` PostBuild 临时拷贝的 `bin\mapDriver.sys` 会在 Release `RemoveLegacyBootstrapAliases` 目标中被删除，仅保留 `bin\VtBootstrapDriver.sys`）。手动补签命令：
@@ -93,7 +93,7 @@ E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\v
 ## 五、 高频红线与 ADR 索引
 
 > [!CAUTION]
-> 完整 **203 篇** ADR 索引（全覆盖，0 断链）与负向知识见 [`docs/decisions/README.md`](docs/decisions/README.md)，以下为最高频蓝屏/检测红线：
+> 完整 **207 篇** ADR 索引（全覆盖，0 断链）与负向知识见 [`docs/decisions/README.md`](docs/decisions/README.md)，以下为最高频蓝屏/检测红线：
 
 1. **Zero IAT 与纯游离 MDL 内存** → `ADR-0001` / `ADR-0006` / `ADR-0034`
    - 严禁调用 `ExAllocatePoolWithTag` 大池或写 `_MMPFN`（PatchGuard `0x109`）；统一使用 `MmAllocatePagesForMdl` 或复用宿主页（`ADR-0041`/`0042`）。
@@ -105,5 +105,6 @@ E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\v
    - 严禁使用 `__attribute__((optnone))`；含长循环/大局部变量的业务文件严禁挂载 `--bcf`；VMP 块内禁 SEH 与 `PAGE` 节（用 `.ksec`），禁跨库 Ultra 嵌套。
 5. **只读监控与 WFP/USB 安全边界** → `ADR-0033` / `ADR-0036` / `ADR-0046` / `ADR-0054` / `ADR-0058` / `ADR-0198`
    - 严禁强写第三方驱动只读页（`0x109` / `0xBE`）；解引用内核指针前必须经过 `Utils::IsValidKernelRange` 跨页校验（内核 SEH 无法捕获系统空间未映射页 `0x50`）；WFP `ResetState` 前必须 CAS 还原 Wrapper。
-6. **VT / SVM 生命周期与栈安全** → `ADR-0051` / `ADR-0055` / `ADR-0056` / `ADR-0062` / `ADR-0149` / `ADR-0153`
-   - 严禁将 `MSR_VM_HSAVE_PA` 复用于 `VMSAVE/VMLOAD`；`#VMEXIT` 内严禁调 `DbgPrintEx`/`MmGetVirtualForPhysical`；Bootstrap 大结构离栈（防 `0x50`）；AMD-SVM 停机须满足 `expected=after=ack` 后才释放运行时。
+6. **VT / SVM 生命周期、ABI、栈安全与 Ring -1 多核并发** → `ADR-0051` / `ADR-0055` / `ADR-0056` / `ADR-0062` / `ADR-0149` / `ADR-0153` / `ADR-0200` / `ADR-0201` / `ADR-0202` / `ADR-0203`
+   - 严禁将 `MSR_VM_HSAVE_PA` 复用于 `VMSAVE/VMLOAD`；`#VMEXIT` 内严禁调 `DbgPrintEx`/`MmGetVirtualForPhysical`/`MmAllocateIndependentPages`；Bootstrap 大结构离栈（防 `0x50`/`0x7F`）且状态变更 IOCTL 须受 `g_ioctl_state_lock` 串行化并原子删设备；AMD-SVM 崩溃关闭须严格遵守 `sys_cr3 -> (if SVME) STGI -> HSAVE -> EFER`；三份 VT 工程严禁回退 `/W0` 且诊断版本号/标志位/94~97 号 Hypercall 须唯一来自 `vt/common/vt_abi.h`；无 HV 探测须经 `VtEngine::ProbeHypervisorActive` 24 KiB 扩栈执行；
+   - **Ring -1 并发、对齐、边界与跳板红线（`ADR-0201` / `ADR-0202` / `ADR-0203`）**：严禁跨 Ring 0/Ring -1 共享自旋锁；严禁跨核直接写他核运行中 `ept`/`npt`/`probe_mtf`（全核装卸统一经单所有者延迟队列或动态 `KeIpiGenericCall` 广播，进程退出前必先 `EhRemoveAllByProcess`）；`vcpu_ept_data` 严禁在 `mmr[120]` 与 `mmr_mtf_pte` 间插字段（`struct vcpu` 仅允许尾部追加）；`vmresume` 后禁滑入 `stop_virtualization`；Host NMI 须经 NMI-window 注入、双端 `LMSW` 必保 `CR0.PE=1`、`hv::create` 显式拒绝 `vcpu_count > 64`；AMD 禁写 `tlb_control=0`、事件环禁持锁拷贝 Guest 或回退 `next_seq`、Zero IAT 禁调静态展开的 `ExInitializeFastMutex` 宏、跳板生成须用 `hde64s` 拒绝 RIP 相对与相对分支前导指令；多核预分配回滚须按 `vcpu_count` 释放，Ring -1 扩表须先填字段 + `_ReadWriteBarrier()` 后发布 `count`，头文件 `#pragma pack(push, 1)` 必须就近 `pop` 禁污染 `<winioctl.h>`。

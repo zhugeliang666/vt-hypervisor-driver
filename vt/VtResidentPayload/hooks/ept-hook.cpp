@@ -42,6 +42,12 @@ static uint64_t resolve_process_cr3(PEPROCESS process) {
     return read_process_cr3(process);
 }
 
+static uint64_t resolve_effective_cr3(PEPROCESS process, uint64_t va) {
+    if (va >= 0xFFFF800000000000ULL && g_ghv->system_cr3.flags)
+        return g_ghv->system_cr3.flags & ~static_cast<uint64_t>(0xFFF);
+    return resolve_process_cr3(process);
+}
+
 // --- 钩子表管理（向 vtcall-hook.cpp 暴露） ---
 
 void init_ept_hook_table() {
@@ -213,9 +219,11 @@ ept_hook_entry* eh_prepare_entry(PEPROCESS process, uint64_t va,
     if (full_zero) {
         memset(fake, 0, 0x1000);
     } else {
-        void* orig_hva = gva2hva(c, reinterpret_cast<void*>(va_page));
-        if (orig_hva) memcpy(fake, orig_hva, 0x1000);
-        else          memset(fake, 0, 0x1000);
+        if (read_guest_virtual_memory(c, reinterpret_cast<void*>(va_page), fake, 0x1000) != 0x1000) {
+            free_entry_locked(entry);
+            t.lock.release();
+            return nullptr;
+        }
     }
 
     t.lock.release();
@@ -229,6 +237,7 @@ void eh_install_self(vcpu* cpu, ept_hook_entry* entry) {
     if (!entry) return;
 
     auto self_idx = vcpu_idx(cpu);
+    if (self_idx >= 64) return;
     uint64_t bit = 1ULL << self_idx;
 
     auto& t = g_ghv->ept_hook_table;
@@ -252,44 +261,20 @@ void eh_install_self(vcpu* cpu, ept_hook_entry* entry) {
     t.lock.release();
 }
 
-// 从单个调用 vCPU 为所有 vCPU 安装（Host 处理函数路径）。
-// 当没有 IPI 协同汇合时使用——当前 vCPU 同步修改所有 vCPU 的 EPT 页表树，
-// 并置位 pending_ept_invept_bitmap，以便其他 vCPU 在下一次 vmexit 时刷新各自的 TLB。
-//
-// 这是经过验证的可靠模式：NtSetEvent 通过此路径安装（单个 vCPU 写入全部 16 棵 EPT 树
-// + 本地执行 invept_all_context），PMO 驱动端 IPI 成功产生 handler_count > 0, hit_count > 0。
+// 严格遵循每核 EPT 单所有者模型：绝不从当前核跨核修改他核 EPT 页表树，
+// 统一经延迟队列由各核在自身下一次 #VMEXIT 自行排空安装。
 void eh_install_all(vcpu* cpu, ept_hook_entry* entry) {
-    if (!entry) return;
+    (void)eh_install_all_deferred(cpu, entry);
+}
 
-    auto self_idx = vcpu_idx(cpu);
-    uint32_t vcpu_count = g_ghv->vcpu_count;
-
-    auto& t = g_ghv->ept_hook_table;
-    t.lock.acquire();
-    auto orig_pfn = entry->orig_pfn;
-    auto fake_pfn = entry->fake_pfn;
-    uint8_t view_mode = entry->is_fake_page;
-    uint64_t bitmap_snapshot = entry->per_vcpu_active_bitmap;
-    t.lock.release();
-
-    uint64_t newly_installed_bitmap = 0;
-    for (uint32_t v = 0; v < vcpu_count; v++) {
-        uint64_t bit = 1ULL << v;
-        if (bitmap_snapshot & bit) continue;
-        if (install_ept_hook(g_ghv->vcpus[v].ept, orig_pfn, fake_pfn, view_mode))
-            newly_installed_bitmap |= bit;
+void cancel_pending_ept_install(ept_hook_entry* entry) {
+    if (!entry || !g_ghv)
+        return;
+    for (uint32_t i = 0; i < g_ghv->pending_install_capacity; i++) {
+        _InterlockedCompareExchangePointer(
+            (PVOID volatile*)&g_ghv->pending_ept_install_entries[i],
+            nullptr, entry);
     }
-
-    if (newly_installed_bitmap) {
-        t.lock.acquire();
-        entry->per_vcpu_active_bitmap |= newly_installed_bitmap;
-        t.lock.release();
-    }
-
-    uint64_t others = newly_installed_bitmap & ~(1ULL << self_idx);
-    if (others)
-        _InterlockedOr64((volatile LONG64*)&g_ghv->pending_ept_invept_bitmap,
-                         (LONG64)others);
 }
 
 // drain_pending_installs：扫描延迟安装队列数组，安装当前 vCPU 尚未加载的所有条目。
@@ -323,8 +308,11 @@ void drain_pending_installs(vcpu* cpu) {
 
 // Host 处理函数延迟安装：当前 vCPU 立即安装本核 EPT，
 // 其他 vCPU 加入队列并置位标志位，在各自下一次 vmexit 时自行排空安装。
-void eh_install_all_deferred(vcpu* cpu, ept_hook_entry* entry) {
-    if (!entry) return;
+bool eh_install_all_deferred(vcpu* cpu, ept_hook_entry* entry) {
+    if (!entry || !cpu) return false;
+
+    auto self_idx = vcpu_idx(cpu);
+    if (self_idx >= 64) return false;
 
     // 1) 当前 vCPU 立即安装本核 EPT（无并发竞态——操作私有树）。
     eh_install_self(cpu, entry);
@@ -348,16 +336,17 @@ void eh_install_all_deferred(vcpu* cpu, ept_hook_entry* entry) {
     }
     if (!placed) {
         _InterlockedIncrement64((volatile LONG64*)&g_ghv->diag_pending_queue_full);
-        return;
+        return false;
     }
 
     // 3) 为其他所有 vCPU 置位就绪位图。当前 vCPU 已完成。
     uint32_t vc = g_ghv->vcpu_count;
-    auto self_idx = vcpu_idx(cpu);
     uint64_t others = ((vc >= 64) ? ~0ULL : ((1ULL << vc) - 1))
                       & ~(1ULL << self_idx);
-    _InterlockedOr64((volatile LONG64*)&g_ghv->pending_ept_install_bitmap,
-                     (LONG64)others);
+    if (others)
+        _InterlockedOr64((volatile LONG64*)&g_ghv->pending_ept_install_bitmap,
+                         (LONG64)others);
+    return true;
 }
 
 void* eh_get_fake_hva_for_entry(ept_hook_entry* entry, uint64_t va) {
@@ -372,7 +361,24 @@ bool eh_install_internal(vcpu* cpu, PEPROCESS process, uint64_t va,
     bool freshly = false;
     auto entry = eh_prepare_entry(process, va, full_zero, view_mode, &freshly);
     if (!entry) return false;
-    eh_install_self(cpu, entry);
+    if (!eh_install_all_deferred(cpu, entry)) {
+        if (freshly) {
+            auto self_idx = vcpu_idx(cpu);
+            uint64_t self_bit = (self_idx < 64) ? (1ULL << self_idx) : 0ULL;
+            auto& t = g_ghv->ept_hook_table;
+            t.lock.acquire();
+            bool need_remove = (entry->per_vcpu_active_bitmap & self_bit) != 0;
+            uint64_t orig_pfn = entry->orig_pfn;
+            entry->per_vcpu_active_bitmap &= ~self_bit;
+            bool free_now = (entry->per_vcpu_active_bitmap == 0);
+            if (free_now)
+                free_entry_locked(entry);
+            t.lock.release();
+            if (need_remove)
+                remove_ept_hook(cpu->ept, orig_pfn);
+        }
+        return false;
+    }
     return true;
 }
 
@@ -435,9 +441,15 @@ void vmcall_eh_remove(vcpu* const cpu) {
     auto process = reinterpret_cast<PEPROCESS>(cpu->ctx->rcx);
     auto va = cpu->ctx->rdx;
     auto va_page = eh::page_align(va);
-    auto cpu_bit = 1ULL << eh::vcpu_idx(cpu);
+    auto const self_idx = eh::vcpu_idx(cpu);
+    if (self_idx >= 64) {
+        cpu->ctx->rax = 0;
+        skip_instruction();
+        return;
+    }
+    auto cpu_bit = 1ULL << self_idx;
 
-    auto process_cr3 = eh::resolve_process_cr3(process);
+    auto process_cr3 = eh::resolve_effective_cr3(process, va_page);
 
     auto& t = g_ghv->ept_hook_table;
     t.lock.acquire();
@@ -456,8 +468,10 @@ void vmcall_eh_remove(vcpu* const cpu) {
 
     auto orig_pfn = entry->orig_pfn;
     bool free_now = (entry->per_vcpu_active_bitmap == 0);
-    if (free_now)
+    if (free_now) {
+        eh::cancel_pending_ept_install(entry);
         eh::free_entry_locked(entry);
+    }
 
     t.lock.release();
 
@@ -473,9 +487,14 @@ void vmcall_eh_enable(vcpu* const cpu) {
     auto va = cpu->ctx->rdx;
     auto va_page = eh::page_align(va);
     auto cpu_idx = eh::vcpu_idx(cpu);
+    if (cpu_idx >= 64) {
+        cpu->ctx->rax = 0;
+        skip_instruction();
+        return;
+    }
     auto cpu_bit = 1ULL << cpu_idx;
 
-    auto process_cr3 = eh::resolve_process_cr3(process);
+    auto process_cr3 = eh::resolve_effective_cr3(process, va_page);
 
     auto& t = g_ghv->ept_hook_table;
     t.lock.acquire();
@@ -509,9 +528,15 @@ void vmcall_eh_disable(vcpu* const cpu) {
     auto process = reinterpret_cast<PEPROCESS>(cpu->ctx->rcx);
     auto va = cpu->ctx->rdx;
     auto va_page = eh::page_align(va);
-    auto cpu_bit = 1ULL << eh::vcpu_idx(cpu);
+    auto const self_idx = eh::vcpu_idx(cpu);
+    if (self_idx >= 64) {
+        cpu->ctx->rax = 0;
+        skip_instruction();
+        return;
+    }
+    auto cpu_bit = 1ULL << self_idx;
 
-    auto process_cr3 = eh::resolve_process_cr3(process);
+    auto process_cr3 = eh::resolve_effective_cr3(process, va_page);
 
     auto& t = g_ghv->ept_hook_table;
     t.lock.acquire();
@@ -545,7 +570,7 @@ void vmcall_eh_write(vcpu* const cpu) {
     auto src_va = cpu->ctx->r8;
     auto size = cpu->ctx->r9;
 
-    auto process_cr3 = eh::resolve_process_cr3(process);
+    auto process_cr3 = eh::resolve_effective_cr3(process, dst_va);
     if (!process_cr3) {
         cpu->ctx->rax = 0;
         skip_instruction();
@@ -575,7 +600,7 @@ void vmcall_eh_get_va(vcpu* const cpu) {
     auto va_page = eh::page_align(va);
     auto offset = va & static_cast<uint64_t>(0xFFF);
 
-    auto process_cr3 = eh::resolve_process_cr3(process);
+    auto process_cr3 = eh::resolve_effective_cr3(process, va_page);
 
     auto& t = g_ghv->ept_hook_table;
     t.lock.acquire();
@@ -597,7 +622,13 @@ void vmcall_eh_get_va(vcpu* const cpu) {
 
 void vmcall_eh_remove_all_by_process(vcpu* const cpu) {
     auto process = reinterpret_cast<PEPROCESS>(cpu->ctx->rcx);
-    auto cpu_bit = 1ULL << eh::vcpu_idx(cpu);
+    auto const self_idx = eh::vcpu_idx(cpu);
+    if (self_idx >= 64) {
+        cpu->ctx->rax = 0;
+        skip_instruction();
+        return;
+    }
+    auto cpu_bit = 1ULL << self_idx;
 
     auto process_cr3 = eh::resolve_process_cr3(process);
 
@@ -617,8 +648,10 @@ void vmcall_eh_remove_all_by_process(vcpu* const cpu) {
                     pfns[n++] = e->orig_pfn;
                 e->per_vcpu_active_bitmap &= ~cpu_bit;
             }
-            if (e->per_vcpu_active_bitmap == 0)
+            if (e->per_vcpu_active_bitmap == 0) {
+                eh::cancel_pending_ept_install(e);
                 eh::free_entry_locked(e);
+            }
         }
         e = next;
     }
