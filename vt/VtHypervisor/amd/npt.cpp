@@ -96,6 +96,18 @@ static bool split_2mb_pde(npt_data& npt, u64 const physical_address) {
 	return true;
 }
 
+static void sync_exec_view_high_pml4(npt_data& npt) {
+	// 同步 >=512 GiB（pml4[1..511]）动态高物理地址映射到执行视图并置位 NX，
+	// 避免 Hook 页内访问大 BAR/MMIO 时在执行视图与普通根之间陷入 #NPF 活锁。
+	for (size_t i = 1; i < 512; ++i) {
+		if (npt.pml4[i].present) {
+			npt.exec_view.pml4[i].flags = npt.pml4[i].flags | paging_nx_bit;
+		} else {
+			npt.exec_view.pml4[i].flags = 0;
+		}
+	}
+}
+
 static void init_exec_view(npt_data& npt) {
 	auto& exec = npt.exec_view;
 	RtlZeroMemory(&exec, sizeof(exec));
@@ -112,6 +124,7 @@ static void init_exec_view(npt_data& npt) {
 		exec.pdpt[i].flags = npt.pdpt[i].flags;
 		exec.pdpt[i].execute_disable = 1;
 	}
+	sync_exec_view_high_pml4(npt);
 
 	exec.pml4_pa = phys_pa(exec.pml4);
 	for (size_t i = 0; i < npt_exec_view_max_blocks; ++i) {
@@ -298,6 +311,7 @@ bool ensure_npt_mapped(npt_data& npt, u64 const physical_address) {
 		pml4e.write = 1;
 		pml4e.supervisor = 1;
 		pml4e.page_frame_number = npt.free_pt_pfns[page_idx];
+		npt.exec_view.pml4[pml4_idx].flags = pml4e.flags | paging_nx_bit;
 	}
 
 	auto const pdpte = get_npt_pdpte(npt, physical_address);
@@ -526,6 +540,7 @@ bool activate_npt_exec_view(npt_data& npt, npt_hook_node const& hook) {
 		return fail();
 
 	if (exec.cached_hook_generation == npt.hook_generation && exec.pt_count != 0) {
+		sync_exec_view_high_pml4(npt);
 		exec.active = true;
 		exec.active_orig_pfn = hook.orig_pfn;
 		exec.active_exec_pfn = hook_exec_pfn(hook);
@@ -541,6 +556,7 @@ bool activate_npt_exec_view(npt_data& npt, npt_hook_node const& hook) {
 		exec.pdpt[i].execute_disable = 1;
 		exec.pdpt_block_index[i] = 0xFFFFu;
 	}
+	sync_exec_view_high_pml4(npt);
 	exec.pd_count = 0;
 	exec.pt_count = 0;
 

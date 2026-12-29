@@ -234,6 +234,21 @@ static void PayloadEptInveptAll()
     PayloadInvept(2, descriptor);
 }
 
+static void PayloadEptInveptSingleContext()
+{
+    __declspec(align(16)) payload_u64 descriptor[2] = {};
+    payload_u64 eptp = 0;
+    if (PayloadVmread(PAYLOAD_VMCS_CTRL_EPT_POINTER, &eptp) && eptp)
+    {
+        descriptor[0] = eptp;
+        PayloadInvept(1, descriptor);
+    }
+    else
+    {
+        PayloadInvept(2, descriptor);
+    }
+}
+
 static bool PayloadEptIsMtrrMsr(payload_u64 msr)
 {
     msr &= 0xFFFFFFFFull;
@@ -2114,34 +2129,32 @@ static bool PayloadEptQueueNativeInstallAllEx(payload_u64 orig_pfn,
 
     if (policy == PAYLOAD_NATIVE_EPT_POLICY_IMMEDIATE_ALL)
     {
-        payload_u64 newly_installed_bitmap = 0;
-        for (payload_u64 index = 0; index < vcpu_count; ++index)
+        // 严格遵守每核 EPT 单所有者模型：仅立即安装当前核自身 EPT，
+        // 其余核保持 pending_bitmap 由各自下一次 #VMEXIT 经 PayloadEptDrainNativePending 自行排空安装。
+        payload_u64 self_idx = PayloadCurrentVcpuIndex();
+        payload_u64 self_mask = (self_idx < 64) ? (1ull << self_idx) : 0ull;
+        if (self_mask && (chosen->pending_bitmap & self_mask))
         {
-            payload_u64 bit = 1ull << index;
-            if (!(chosen->pending_bitmap & bit))
-                continue;
-
-            payload_u64 vcpu_ptr = PayloadEptVcpuPtrByIndex(index);
+            payload_u64 vcpu_ptr = PayloadCurrentVcpuPtr();
             if (PayloadEptNativeInstallForVcpu(vcpu_ptr, orig_pfn, exec_pfn, view_mode))
             {
-                PayloadEptMarkLegacyEntryActive(entry_ptr, bit);
-                _InterlockedAnd64((volatile LONG64*)&chosen->pending_bitmap, ~(LONG64)bit);
-                newly_installed_bitmap |= bit;
+                PayloadEptMarkLegacyEntryActive(entry_ptr, self_mask);
+                _InterlockedAnd64((volatile LONG64*)&chosen->pending_bitmap, ~(LONG64)self_mask);
+                successful_install_bitmap |= self_mask;
                 _InterlockedIncrement64((volatile LONG64*)&g_payload_getbuffer_install_drain_ok);
             }
             else
             {
-                _InterlockedAnd64((volatile LONG64*)&chosen->pending_bitmap, ~(LONG64)bit);
+                _InterlockedAnd64((volatile LONG64*)&chosen->pending_bitmap, ~(LONG64)self_mask);
                 _InterlockedIncrement64((volatile LONG64*)&g_payload_getbuffer_install_drain_fail);
             }
         }
-        successful_install_bitmap |= newly_installed_bitmap;
 
-        payload_u64 self_idx = PayloadCurrentVcpuIndex();
-        payload_u64 others = newly_installed_bitmap;
-        if (self_idx < 64)
-            others &= ~(1ull << self_idx);
-        PayloadEptArmLegacyPendingInvept(others);
+        payload_u64 others = chosen->pending_bitmap;
+        if (self_mask)
+            others &= ~self_mask;
+        if (others)
+            PayloadEptArmLegacyPendingInvept(others);
     }
 
     payload_u64 final_pending = chosen->pending_bitmap;

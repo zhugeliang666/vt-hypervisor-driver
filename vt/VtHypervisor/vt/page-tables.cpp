@@ -93,17 +93,15 @@ static inline void* phys_to_virt_safe(uint64_t pa)
     return MmGetVirtualForPhysical(phys);
 }
 
-static void clone_host_page_table_page(void* dst_page, uint64_t source_pfn)
+static bool clone_host_page_table_page(void* dst_page, uint64_t source_pfn)
 {
     if (!dst_page || !source_pfn)
-        return;
+        return false;
 
+    // 严禁在源页表物理地址超出直接物理映射（>=512 GiB）或不可达时静默清零覆写宿主页表子树。
     auto src = reinterpret_cast<pte_64*>(phys_to_virt_safe(source_pfn << 12));
     if (!src)
-    {
-        memset(dst_page, 0, PAGE_SIZE);
-        return;
-    }
+        return false;
 
     auto dst = reinterpret_cast<pte_64*>(dst_page);
     for (int i = 0; i < 512; ++i)
@@ -119,31 +117,40 @@ static void clone_host_page_table_page(void* dst_page, uint64_t source_pfn)
             dst[i].flags = 0;
         }
     }
+    return true;
 }
 
-static bool allocate_host_table_from_source(char*& free_page,
-                                            uint64_t& use,
-                                            uint64_t source_pfn,
+static bool allocate_host_table_from_source(uint64_t source_pfn,
                                             uint64_t* new_pfn)
 {
-    if (!new_pfn || use >= pages_max)
+    if (!new_pfn || !source_pfn)
         return false;
 
-    char* table_page = free_page;
-    uint64_t pfn = g_ghv->host_page_tables.pages_pfns[use];
+    // 先校验源页表页可访问，避免无效分配消耗页表池。
+    if (!phys_to_virt_safe(source_pfn << 12))
+        return false;
+
+    // 无锁原子领用唯一页槽（禁止跨 Ring 0 / Ring -1 共享自旋锁）。
+    LONG64 const slot = _InterlockedIncrement64(
+        reinterpret_cast<volatile LONG64*>(&g_ghv->host_page_tables.page_use)) - 1;
+    if (slot < 0 || static_cast<uint64_t>(slot) >= pages_max)
+        return false;
+
+    uint64_t const idx = static_cast<uint64_t>(slot);
+    char* const table_page = g_ghv->host_page_tables.pages + PAGE_SIZE * idx;
+    uint64_t pfn = g_ghv->host_page_tables.pages_pfns[idx];
     if (!pfn && !is_executing_on_host_cr3())
     {
         pfn = MmGetPhysicalAddress(table_page).QuadPart >> 12;
-        g_ghv->host_page_tables.pages_pfns[use] = pfn;
+        g_ghv->host_page_tables.pages_pfns[idx] = pfn;
     }
     if (!pfn)
         return false;
 
-    *new_pfn = pfn;
-    clone_host_page_table_page(table_page, source_pfn);
+    if (!clone_host_page_table_page(table_page, source_pfn))
+        return false;
 
-    ++use;
-    free_page += PAGE_SIZE;
+    *new_pfn = pfn;
     return true;
 }
 
@@ -214,16 +221,14 @@ uint64_t get_page_entry(cr3 const guest_cr3, page_table_entry& page_entry)
 
 static bool  map_page(uint64_t va)
 {
-
     pml4e_64* pml4 = g_ghv->host_page_tables.pml4 + pml4_index(va);
-    if (g_ghv->host_page_tables.page_use >= pages_max) {
+    if (static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&g_ghv->host_page_tables.page_use), 0, 0)) >= pages_max) {
         if (!is_executing_on_host_cr3())
             LOG_DEBUG(_XOR_("[VtHypervisor] map_page: pool EXHAUSTED at use=0x%llX (max=0x%llX) va=%p\n"),
                 g_ghv->host_page_tables.page_use, (uint64_t)pages_max, (void*)va);
         return false;
     }
-    char* free_page = g_ghv->host_page_tables.pages + PAGE_SIZE * g_ghv->host_page_tables.page_use;
-    auto& use = g_ghv->host_page_tables.page_use;
 
     page_table_entry page_entry;
 
@@ -252,25 +257,25 @@ static bool  map_page(uint64_t va)
         return false;
     }
 
-    if (!pml4->flags)
     {
-        uint64_t new_pfn = 0;
-        if (!allocate_host_table_from_source(free_page, use, page_entry.pml4.page_frame_number, &new_pfn))
-            return false;
-        pml4->flags = page_entry.pml4.flags;
-        pml4->write = 1;
-        pml4->execute_disable = 0;
-        pml4->page_frame_number = new_pfn;
-    }
-
-    if (pml4->page_frame_number == page_entry.pml4.page_frame_number)
-    {
-        uint64_t new_pfn = 0;
-        if (!allocate_host_table_from_source(free_page, use, page_entry.pml4.page_frame_number, &new_pfn))
-            return false;
-        pml4->write = 1;
-        pml4->execute_disable = 0;
-        pml4->page_frame_number = new_pfn;
+        pml4e_64 cur = {};
+        cur.flags = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&pml4->flags), 0, 0));
+        if (!cur.flags || cur.page_frame_number == page_entry.pml4.page_frame_number)
+        {
+            uint64_t new_pfn = 0;
+            if (!allocate_host_table_from_source(page_entry.pml4.page_frame_number, &new_pfn))
+                return false;
+            pml4e_64 desired = {};
+            desired.flags = cur.flags ? cur.flags : page_entry.pml4.flags;
+            desired.write = 1;
+            desired.execute_disable = 0;
+            desired.page_frame_number = new_pfn;
+            _InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&pml4->flags),
+                static_cast<LONG64>(desired.flags),
+                static_cast<LONG64>(cur.flags));
+        }
     }
 
     auto const pdpt_base = (pdpte_64*)phys_to_virt_safe(pml4->page_frame_number << 12);
@@ -286,27 +291,26 @@ static bool  map_page(uint64_t va)
         return true;
     }
 
-    if (!pdpt->flags)
     {
-        uint64_t new_pfn = 0;
-        if (!allocate_host_table_from_source(free_page, use, page_entry.pdpt.page_frame_number, &new_pfn))
-            return false;
-        pdpt->flags = page_entry.pdpt.flags;
-        pdpt->write = 1;
-        pdpt->execute_disable = 0;
-        pdpt->large_page = 0;
-        pdpt->page_frame_number = new_pfn;
-    }
-
-    if (pdpt->page_frame_number == page_entry.pdpt.page_frame_number)
-    {
-        uint64_t new_pfn = 0;
-        if (!allocate_host_table_from_source(free_page, use, page_entry.pdpt.page_frame_number, &new_pfn))
-            return false;
-        pdpt->write = 1;
-        pdpt->execute_disable = 0;
-        pdpt->large_page = 0;
-        pdpt->page_frame_number = new_pfn;
+        pdpte_64 cur = {};
+        cur.flags = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&pdpt->flags), 0, 0));
+        if (!cur.flags || cur.page_frame_number == page_entry.pdpt.page_frame_number)
+        {
+            uint64_t new_pfn = 0;
+            if (!allocate_host_table_from_source(page_entry.pdpt.page_frame_number, &new_pfn))
+                return false;
+            pdpte_64 desired = {};
+            desired.flags = cur.flags ? cur.flags : page_entry.pdpt.flags;
+            desired.write = 1;
+            desired.execute_disable = 0;
+            desired.large_page = 0;
+            desired.page_frame_number = new_pfn;
+            _InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&pdpt->flags),
+                static_cast<LONG64>(desired.flags),
+                static_cast<LONG64>(cur.flags));
+        }
     }
     auto const pd_base = (pde_64*)phys_to_virt_safe(pdpt->page_frame_number << 12);
     if (!pd_base)
@@ -323,39 +327,35 @@ static bool  map_page(uint64_t va)
         }
         pd->write = 1;
         pd->execute_disable = 0;
-        if (false) {
-            pd->execute_disable = 0;
-        }
         return true;
-    }
-
-    if (!pd->flags)
-    {
-        uint64_t new_pfn = 0;
-        if (!allocate_host_table_from_source(free_page, use, page_entry.pdt.page_frame_number, &new_pfn))
-            return false;
-        pd->flags = page_entry.pdt.flags;
-        pd->write = 1;
-        pd->execute_disable = 0;
-        pd->large_page = 0;
-        pd->page_frame_number = new_pfn;
     }
 
     if (pd->large_page)
     {
         pd->execute_disable = 0;
-
         return true;
     }
-    if (pd->page_frame_number == page_entry.pdt.page_frame_number)
+
     {
-        uint64_t new_pfn = 0;
-        if (!allocate_host_table_from_source(free_page, use, page_entry.pdt.page_frame_number, &new_pfn))
-            return false;
-        pd->write = 1;
-        pd->execute_disable = 0;
-        pd->large_page = 0;
-        pd->page_frame_number = new_pfn;
+        pde_64 cur = {};
+        cur.flags = static_cast<uint64_t>(InterlockedCompareExchange64(
+            reinterpret_cast<volatile LONG64*>(&pd->flags), 0, 0));
+        if (!cur.flags || cur.page_frame_number == page_entry.pdt.page_frame_number)
+        {
+            uint64_t new_pfn = 0;
+            if (!allocate_host_table_from_source(page_entry.pdt.page_frame_number, &new_pfn))
+                return false;
+            pde_64 desired = {};
+            desired.flags = cur.flags ? cur.flags : page_entry.pdt.flags;
+            desired.write = 1;
+            desired.execute_disable = 0;
+            desired.large_page = 0;
+            desired.page_frame_number = new_pfn;
+            _InterlockedCompareExchange64(
+                reinterpret_cast<volatile LONG64*>(&pd->flags),
+                static_cast<LONG64>(desired.flags),
+                static_cast<LONG64>(cur.flags));
+        }
     }
     auto const pt_base = (pte_64*)phys_to_virt_safe(pd->page_frame_number << 12);
     if (!pt_base)
@@ -556,100 +556,6 @@ bool prepare_host_page_tables() {
 	 
       return true;
 	}
-
-
-void update_cr3_monitor_info()
-{
-
-    auto real_cr3_va = (pml4e_64*)(host_physical_memory_base + (g_ghv->g_cr3_monitor.real_cr3.address_of_page_directory << 12));
-    auto fake_cr3_va = (pml4e_64*)(host_physical_memory_base + (g_ghv->g_cr3_monitor.fake_cr3.address_of_page_directory << 12));
-    memcpy(fake_cr3_va, real_cr3_va, sizeof(pml4e_64) * 254);
-    fake_cr3_va[255].flags = (fake_cr3_va[255].flags & (PML4E_64_PAGE_FRAME_NUMBER_FLAG | PML4E_64_IGNORED_2_FLAG)) | (real_cr3_va[255].flags & (~(PML4E_64_PAGE_FRAME_NUMBER_FLAG | PML4E_64_IGNORED_2_FLAG)));
-
-    if ((fake_cr3_va[255].ignored_2 & 0x400) == 0x400)
-    {
-        pdpte_64* real_pdpte_va = (pdpte_64*)(host_physical_memory_base + (real_cr3_va[255].page_frame_number << 12));
-        pdpte_64* fake_pdpte_va = (pdpte_64*)(host_physical_memory_base + (fake_cr3_va[255].page_frame_number << 12));
-        memcpy(fake_pdpte_va, real_pdpte_va, sizeof(pdpte_64) * 448);
-        int i = 448;
-        for (; i < 512; i++)
-            if ((fake_pdpte_va[i].ignored_2 & 0x400) == 0x400)
-                break;
-
-        if (i == 512)
-            memcpy(&fake_pdpte_va[448], &real_pdpte_va[448], sizeof(pdpte_64) * (64));
-        else
-        {
-
-            memcpy(&fake_pdpte_va[448], &real_pdpte_va[448], sizeof(pdpte_64) * (i - 448));
-
-            for (; i < 512; i++)
-            {
-                if ((fake_pdpte_va[i].ignored_2 & 0x400) != 0x400)
-                {
-                    break;
-                }
-
-                fake_pdpte_va[i].flags = (fake_pdpte_va[i].flags & (PDPTE_64_PAGE_FRAME_NUMBER_FLAG | PDPTE_64_IGNORED_2_FLAG)) | (real_pdpte_va[i].flags & ~(PDPTE_64_PAGE_FRAME_NUMBER_FLAG | PDPTE_64_IGNORED_2_FLAG));
-
-                pde_64* real_pde_va = (pde_64*)(host_physical_memory_base + (real_pdpte_va[i].page_frame_number << 12));
-                pde_64* fake_pde_va = (pde_64*)(host_physical_memory_base + (fake_pdpte_va[i].page_frame_number << 12));
-
-                int j = 0;
-                for (; j < 512; j++)
-                    if ((fake_pde_va[j].ignored_2 & 0x400) == 0x400)
-                        break;
-
-                if (j == 512)
-                    memcpy(fake_pde_va, real_pde_va, sizeof(pde_64) * 512);
-                else
-                {
-                    memcpy(&fake_pde_va[0], &real_pde_va[0], sizeof(pde_64) * (j));
-                    for (; j < 512; j++)
-                    {
-
-                        if ((fake_pde_va[j].ignored_2 & 0x400) != 0x400)
-                            break;
-
-                        fake_pde_va[j].flags = (fake_pde_va[j].flags & (PDE_64_PAGE_FRAME_NUMBER_FLAG | PDE_64_IGNORED_2_FLAG)) | (real_pde_va[j].flags & ~(PDE_64_PAGE_FRAME_NUMBER_FLAG | PDE_64_IGNORED_2_FLAG));
-
-                        pte_64* real_pte_va = (pte_64*)(host_physical_memory_base + (real_pde_va[j].page_frame_number << 12));
-                        pte_64* fake_pte_va = (pte_64*)(host_physical_memory_base + (fake_pde_va[j].page_frame_number << 12));
-
-                        int k = 0;
-                        for (; k < 512; k++)
-                            if ((fake_pte_va[k].ignored_1 & 0x1) == 0x1)
-                                break;
-                        if (k == 512)
-                            memcpy(&fake_pte_va[k], &real_pte_va[k], sizeof(pte_64) * 512);
-                        else
-                        {
-                            memcpy(&fake_pte_va[0], &real_pte_va[0], sizeof(pte_64) * (k));
-                            for (; k < 512; k++)
-                            {
-                                if ((fake_pte_va[k].ignored_1 & 0x1) != 0x1)
-                                    break;
-                                fake_pte_va[k].flags = (fake_pte_va[k].flags & (PTE_64_PAGE_FRAME_NUMBER_FLAG | PTE_64_IGNORED_1_FLAG)) | (real_pte_va[k].flags & ~(PTE_64_PAGE_FRAME_NUMBER_FLAG | PTE_64_IGNORED_1_FLAG));
-                               fake_pte_va[k].execute_disable = 0;
-                                fake_pte_va[k].write = 1;
-
-                            }
-                            memcpy(&fake_pte_va[k], &real_pte_va[k], sizeof(pte_64) * (512 - k));
-                        }
-                    }
-                    memcpy(&fake_pde_va[j], &real_pde_va[j], sizeof(pde_64) * (512 - j));
-                }
-            }
-            memcpy(&fake_pdpte_va[i], &real_pdpte_va[i], sizeof(pdpte_64) * (512 - i));
-        }
-    }
-    else
-    {
-        memcpy(&fake_cr3_va[255], &real_cr3_va[255], sizeof(pml4e_64));
-    }
-    memcpy(&fake_cr3_va[256], &real_cr3_va[256], sizeof(pml4e_64*) * 256);
-
-}
 
 
 void update_cr3_map_info()

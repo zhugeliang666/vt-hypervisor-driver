@@ -102,6 +102,18 @@ static void PayloadBridgeMemcheckFirstBad(mapctl_memcheck* req,
     req->first_bad_index = req->checked_pages + req->translate_fail + req->verify_fail;
 }
 
+static void PayloadBridgeBroadcastOthersInvept()
+{
+    payload_u64 vcpu_count = PayloadMinU64(g_cached_hv_diag.vcpu_count, PAYLOAD_EPT_MAX_TRACKED_VCPUS);
+    if (!vcpu_count)
+        return;
+    payload_u64 full = (vcpu_count >= 64) ? ~0ull : ((1ull << vcpu_count) - 1ull);
+    payload_u64 self_idx = PayloadCurrentVcpuIndex();
+    payload_u64 others = (self_idx < 64) ? (full & ~(1ull << self_idx)) : full;
+    if (others)
+        PayloadEptArmLegacyPendingInvept(others);
+}
+
 static bool PayloadBridgeHideOnePfnAllVcpus(payload_u64 current_vcpu,
                                             payload_u64 default_dummy_pfn,
                                             payload_u64 pfn,
@@ -401,6 +413,8 @@ static bool PayloadBridgeMemcheckPoolBlocks(mapctl_memcheck* req,
     return true;
 }
 
+static volatile payload_u64 g_payload_memcheck_dummy_fail_count = 0;
+
 static payload_u64 PayloadBridgeHandleMemcheck(mapctl_memcheck* req,
                                                payload_u64 flags,
                                                payload_u64 max_pages,
@@ -446,9 +460,8 @@ static payload_u64 PayloadBridgeHandleMemcheck(mapctl_memcheck* req,
     req->dummy_pfn = dummy_pfn;
     if (!dummy_pfn)
     {
-        PAYLOAD_LOG("[VtResidentPayload] [-] memcheck dummy PFN lookup failed backend_flags=0x%llX vcpu=0x%llX npt_off=0x%llX dummy_off=0x%llX\n",
-            g_cached_hv_diag.flags, current_vcpu, g_cached_hv_diag.vcpu_off_svm_npt,
-            g_cached_hv_diag.svm_npt_off_dummy_page_pfn);
+        // Ring -1 (#VMEXIT) 严禁调用 PAYLOAD_LOG (DbgPrintEx)，改记无锁诊断计数
+        _InterlockedIncrement64((volatile LONG64*)&g_payload_memcheck_dummy_fail_count);
         req->verify_fail++;
         req->done = 1;
         return req->result;
@@ -527,6 +540,12 @@ static payload_u64 PayloadBridgeHandleMemcheck(mapctl_memcheck* req,
     req->next_page = 0;
 
 memcheck_done_partial:
+    if (repair && req->checked_pages)
+    {
+        if (!PayloadIsAmdSvmBackend())
+            PayloadDbgWatchInveptAll();
+        PayloadBridgeBroadcastOthersInvept();
+    }
     // 双视图下 .text 执行页保留原始 PFN，普通读取页映射为零页。
     // 因此仅当所有可见页都属于 IMAGE 范围时才放行，其他范围仍必须完全隐藏。
     bool const image_dual_view_ok =
@@ -582,14 +601,19 @@ static payload_u64 PayloadBridgeHandleMemcheckHypercall(payload_guest_context* c
         &cursor_page,
         sizeof(cursor_page));
 
+    payload_u64 vcpu_idx = PayloadCurrentVcpuIndex();
+    if (vcpu_idx >= 64)
+        return PayloadBridgeCompleteHypercall(ctx, code, PAYLOAD_RESULT_INVALID_CONTEXT);
+    mapctl_memcheck* scratch = &g_payload_vcpu_status_scratch[vcpu_idx].memcheck;
+
     payload_u64 result = PayloadBridgeHandleMemcheck(
-        &g_payload_memcheck_scratch,
+        scratch,
         flags,
         max_pages,
         cursor_kind,
         cursor_index,
         cursor_page);
-    if (!PayloadGuestCopyFromHostBuffer(guest_cr3, ctx->rcx, &g_payload_memcheck_scratch, sizeof(g_payload_memcheck_scratch)))
+    if (!PayloadGuestCopyFromHostBuffer(guest_cr3, ctx->rcx, scratch, sizeof(*scratch)))
         return PayloadBridgeCompleteHypercall(ctx, code, PAYLOAD_RESULT_INVALID_CONTEXT);
 
     return PayloadBridgeCompleteHypercall(ctx, code, result);

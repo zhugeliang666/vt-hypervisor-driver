@@ -671,6 +671,16 @@ typedef NTSTATUS(NTAPI *FuncTypeDef_ZwSetValueKey)(
 typedef KPRIORITY(NTAPI *FuncTypeDef_KeSetPriorityThread)(
     _Inout_ PKTHREAD Thread,
     _In_ KPRIORITY Priority);
+typedef NTSTATUS(NTAPI *FuncTypeDef_KeExpandKernelStackAndCalloutEx)(
+    _In_ VOID(NTAPI *Callout)(_In_opt_ PVOID Parameter),
+    _In_opt_ PVOID Parameter,
+    _In_ SIZE_T Size,
+    _In_ BOOLEAN Wait,
+    _In_opt_ PVOID Context);
+typedef ULONG_PTR(NTAPI *FuncTypeDef_KeIpiGenericCall)(
+    _In_ PKIPI_BROADCAST_WORKER BroadcastFunction,
+    _In_ ULONG_PTR Context);
+typedef VOID(NTAPI *FuncTypeDef_KeFlushQueuedDpcs)(VOID);
 
 /* ---- ndis.sys 动态网络协议与微端口直连函数类型定义 (Zero-IAT) ---- */
 typedef NTSTATUS(NTAPI *FuncTypeDef_NdisRegisterProtocolDriver)(
@@ -887,6 +897,9 @@ typedef struct _MACHENIKE_PFN
     FuncTypeDef_ZwQueryValueKey ZwQueryValueKey;
     FuncTypeDef_ZwSetValueKey ZwSetValueKey;
     FuncTypeDef_KeSetPriorityThread KeSetPriorityThread;
+    FuncTypeDef_KeExpandKernelStackAndCalloutEx KeExpandKernelStackAndCalloutEx;
+    FuncTypeDef_KeIpiGenericCall KeIpiGenericCall;
+    FuncTypeDef_KeFlushQueuedDpcs KeFlushQueuedDpcs;
     /* WSK 套接字函数（来自 netio.sys） */
     FuncTypeDef_WskRegister WskRegister;
     FuncTypeDef_WskCaptureProviderNPI WskCaptureProviderNPI;

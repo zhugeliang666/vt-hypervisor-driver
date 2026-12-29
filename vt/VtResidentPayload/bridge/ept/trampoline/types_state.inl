@@ -113,7 +113,7 @@ static payload_u64 PayloadEptTrampReadDummyPfn(payload_u64 vcpu)
     if (!PayloadIsKernelPointer(vcpu))
         return 0;
     payload_u64 field = 0;
-    if ((g_cached_hv_diag.flags & 2ull) != 0)
+    if ((g_cached_hv_diag.flags & MAPCTL_HV_DIAG_FLAG_AMD_SVM) != 0)
     {
         if (!g_cached_hv_diag.vcpu_off_svm_npt ||
             g_cached_hv_diag.vcpu_off_svm_npt > (~0ull - vcpu))

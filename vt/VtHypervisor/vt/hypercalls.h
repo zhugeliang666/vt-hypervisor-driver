@@ -240,6 +240,7 @@ namespace hc {
     // args[0] = guest VA of uint64[数量计数] PFN 数组, args[1] = 数量计数.
     // Returns 数量计数 of PFNs 执行成功fully redirected to dummy_page_pfn.
     void hide_pfn_list(vcpu* cpu);
+    void unhide_pfn_list(vcpu* cpu);
 
     void ept_probe_install(vcpu* cpu);
     void ept_probe_remove(vcpu* cpu);
@@ -266,14 +267,6 @@ namespace hc {
 
     void install_breakpoint_hook(vcpu* cpu);
 
-
-    void remove_breakpoint_hook(vcpu* cpu);
-
-    void add_protect_process(vcpu* cpu);
-
-    void remove_protect_process(vcpu* cpu);
-
-
     void add_cr3_monitor(vcpu* cpu);
 
     void remove_cr3_monitor(vcpu* cpu);
@@ -287,23 +280,15 @@ namespace hc {
 
     void cr3_monitor_jmp(vcpu* cpu);
 
-    void add_cr3_monitor_thread_s(vcpu* cpu);
-
-    void remove_cr3_monitor_thread_s(vcpu* cpu);
-
     void active_cr3_monitor_data_region(vcpu* cpu);
 
     void add_cr3_map(vcpu* cpu);
-
-    void add_cr3_map_by_user_mode(vcpu* cpu);
 
     void remove_cr3_map(vcpu* cpu);
 
     void start_get_game_cr3(vcpu* cpu);
 
     void start_get_game_cr3_by_pid(vcpu* cpu);
-
-    void get_src_cr3(vcpu* cpu);
 
     void add_real_cr3(vcpu* cpu);
 

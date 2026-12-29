@@ -7,6 +7,9 @@ description: >
 
 # ACE-SSC-DRV64.sys 扫描与遥测核心驱动全量原生函数 (.text / PAGE / INIT) 深度逆向与规避指南
 
+> [!NOTE]
+> 本文档为针对外部驱动 `ACE-SSC-DRV64.sys`（基址 `0x140000000`）的静态逆向知识库，本仓库（`vt-hypervisor-driver`）源码中无对应实现引用。
+
 ## 1. 模块总架构与节区拓扑
 
 `ACE-SSC-DRV64.sys` 是腾讯 ACE 反作弊体系中负责**内核态态势感知、底层威胁扫描、未导出句柄审计、硬件虚拟化对抗与系统级 ETW 遥测上报**的核心执行体。模块基址 `0x140000000`。
@@ -222,7 +225,7 @@ description: >
 | 21 | `0x140016780` | `sub_140016780` | `.text` | 45 B | 崩溃惩罚 | 致命安全违规 `KeBugCheckEx` 停机入口 A |
 | 22 | `0x1400167c0` | `sub_1400167C0` | `.text` | 47 B | 崩溃惩罚 | 致命安全违规 `KeBugCheckEx` 停机入口 B |
 | 23 | `0x14001f000` | `DriverEntry` | `INIT` | 260 B | 生命周期 | 驱动原生初始化主入口点与设备对象构建 |
-| ... | ... | ... | ... | ... | ... | *(全部 102 个函数已在 NON_VM_FUNCTIONS_COMPLETE_ANALYSIS.md 中逐行收录)* |
+| ... | ... | ... | ... | ... | ... | *(其余函数收录于外部逆向归档文档 `NON_VM_FUNCTIONS_COMPLETE_ANALYSIS.md`，未随本仓库提交)* |
 
 ---
 

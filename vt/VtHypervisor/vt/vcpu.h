@@ -273,7 +273,15 @@ struct vcpu {
     volatile uint64_t last_cr2;
     volatile uint64_t last_rsp;
   } host_exception_diag;
+
+  // 当前活动 Host 栈区间（支持初始栈与扩展栈跨平台异常反查，严禁读 Intel VPID）。
+  volatile uint64_t active_host_stack_low;
+  volatile uint64_t active_host_stack_high;
+  // 平台无关虚拟化在役标志（Intel VMX / AMD SVM 统一启停追踪）。
+  volatile bool cpu_virtualized;
 };
+
+inline constexpr uint64_t vcpu_host_stack_anchor_magic = 0x485354414E434831ULL; // 'HSTANCH1'
 
 inline constexpr uint64_t vcpu_status_canary_head   = 0x53544154434E5231ULL; // 'STATCNR1'
 inline constexpr uint64_t vcpu_status_canary_tail   = 0x53544154434E5232ULL; // 'STATCNR2'

@@ -78,6 +78,7 @@ struct VT_HOOK_EVENT_CALLBACK_ENTRY
     ULONG CallbackId;
     PFN_VT_VMCALL_HOOK_EVENT_CALLBACK Callback;
     PVOID Context;
+    BOOLEAN PendingRemove;
 };
 
 struct VT_HOOK_EVENT_POLL_BUFFER
@@ -92,6 +93,12 @@ static volatile LONG s_VtHookEventCallbackCount = 0;
 static VT_HOOK_EVENT_CALLBACK_ENTRY s_VtHookEventCallbacks[kVtHookEventCallbackCapacity] = {};
 static ULONG64 s_VtHookEventAfterSeq = 0;
 __declspec(align(16)) static VT_HOOK_EVENT_POLL_BUFFER s_VtHookEventPollBuffer = {};
+static FAST_MUTEX s_VtHookEventPollMutex = {};
+static volatile LONG s_VtHookEventPollMutexReady = 0;
+static PVOID volatile s_VtHookEventPollThread = NULL;
+static volatile LONG s_VtHookEventCallbackInFlight = 0;
+static KEVENT s_VtHookEventCallbackDrainedEvent = {};
+static volatile LONG s_VtHookEventDrainedEventReady = 0;
 
 static BOOLEAN VtSetVmcallHookEventState(_In_ BOOLEAN Enabled);
 
@@ -1115,8 +1122,11 @@ static BOOLEAN VtEmbeddedAllocate(_In_ PEPROCESS Process, _In_ SIZE_T Size, _In_
         {
             PVOID freeAddress = address;
             SIZE_T freeSize = 0;
-            g_pGlobalUserVar->Func.ZwFreeVirtualMemory(
-                (HANDLE)(LONG_PTR)-1, &freeAddress, &freeSize, MEM_RELEASE);
+            if (g_pGlobalUserVar && g_pGlobalUserVar->Func.ZwFreeVirtualMemory)
+            {
+                g_pGlobalUserVar->Func.ZwFreeVirtualMemory(
+                    (HANDLE)(LONG_PTR)-1, &freeAddress, &freeSize, MEM_RELEASE);
+            }
             address = NULL;
             regionSize = 0;
         }
@@ -1919,6 +1929,62 @@ static BOOLEAN VtIsAmdCpu(VOID)
 
 typedef ULONG64(__fastcall *FN_VMCALL_STUB)(const VT_HYPERCALL_INPUT *pInput);
 
+struct VT_EXPANDED_HYPERCALL_CTX
+{
+    const VT_HYPERCALL_INPUT *Input;
+    ULONG64 Result;
+    BOOLEAN Completed;
+};
+
+static NO_OBFUS ULONG64 VtExecHypercallStub(_In_ const VT_HYPERCALL_INPUT *pInput)
+{
+    ULONG64 result = 0;
+    __try
+    {
+        const BOOLEAN bAmd = VtIsAmdCpu();
+        const FN_VMCALL_STUB fnVmCall = (FN_VMCALL_STUB)(const void *)(bAmd ? s_SvmCallStub : s_VmCallStub);
+        result = fnVmCall(pInput);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        result = 0;
+    }
+    return result;
+}
+
+static __declspec(noinline) VOID NTAPI VtExpandedHypercallCallout(_In_opt_ PVOID Parameter)
+{
+    VT_EXPANDED_HYPERCALL_CTX *pCtx = (VT_EXPANDED_HYPERCALL_CTX *)Parameter;
+    if (!pCtx || !pCtx->Input)
+        return;
+
+    pCtx->Result = VtExecHypercallStub(pCtx->Input);
+    pCtx->Completed = TRUE;
+}
+
+static ULONG64 VtInvokeProbeOnExpandedStack(_In_opt_ PMACHENIKE_KERNEL_INTERFACE UserVar,
+                                            _In_ const VT_HYPERCALL_INPUT *pInput)
+{
+    if (!pInput || (KIRQL)__readcr8() > APC_LEVEL)
+        return 0;
+
+    PMACHENIKE_KERNEL_INTERFACE pApi = UserVar ? UserVar : g_pGlobalUserVar;
+    if (!pApi || !pApi->Func.KeExpandKernelStackAndCalloutEx)
+        return 0;
+
+    VT_EXPANDED_HYPERCALL_CTX ctx = {};
+    ctx.Input = pInput;
+    ctx.Result = 0;
+    ctx.Completed = FALSE;
+
+    const NTSTATUS st = pApi->Func.KeExpandKernelStackAndCalloutEx(
+        VtExpandedHypercallCallout, &ctx, 24 * 1024, FALSE, NULL);
+    if (!NT_SUCCESS(st) || !ctx.Completed)
+        return 0;
+
+    return ctx.Result;
+}
+
 NO_OBFUS ULONG64 VtEngine::RawHypercall(_In_ VT_HYPERCALL_CODE Code, _In_ ULONG64 Arg0, _In_ ULONG64 Arg1,
                                         _In_ ULONG64 Arg2, _In_ ULONG64 Arg3, _In_ ULONG64 Arg4, _In_ ULONG64 Arg5)
 {
@@ -1931,22 +1997,56 @@ NO_OBFUS ULONG64 VtEngine::RawHypercall(_In_ VT_HYPERCALL_CODE Code, _In_ ULONG6
     input.Args[4] = Arg4;
     input.Args[5] = Arg5;
 
-    ULONG64 result = 0;
-    __try
-    {
-        const BOOLEAN bAmd = VtIsAmdCpu();
-        if (!bAmd && (__readcr4() & (1ULL << 13)) == 0)
-        {
-            return 0;
-        }
-        const FN_VMCALL_STUB fnVmCall = (FN_VMCALL_STUB)(const void *)(bAmd ? s_SvmCallStub : s_VmCallStub);
-        result = fnVmCall(&input);
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER)
-    {
-        result = 0;
-    }
-    return result;
+    // 已确认虚拟化激活时直接走热路径；未激活时非 PING 立即门控返 0，
+    // PING 类调用通过 24 KiB 扩展栈安全探测，避免低剩余栈 #UD 引发 0x7F。
+    if (InterlockedCompareExchange(&s_bVtActive, 0, 0) != 0)
+        return VtExecHypercallStub(&input);
+
+    if (Code != VT_HC_PING && Code != VT_HC_PAYLOAD_PING)
+        return 0;
+
+    return VtInvokeProbeOnExpandedStack(g_pGlobalUserVar, &input);
+}
+
+BOOLEAN VtEngine::ProbeHypervisorActive(_In_opt_ PMACHENIKE_KERNEL_INTERFACE UserVar,
+                                        _Out_opt_ PBOOLEAN OutHvOk,
+                                        _Out_opt_ PBOOLEAN OutPayloadOk,
+                                        _Out_opt_ PULONG64 OutPong)
+{
+    if (OutHvOk)
+        *OutHvOk = FALSE;
+    if (OutPayloadOk)
+        *OutPayloadOk = FALSE;
+    if (OutPong)
+        *OutPong = 0;
+
+    VT_HYPERCALL_INPUT hvInput = {};
+    hvInput.Flags = (VT_HYPERCALL_KEY << 8) | ((ULONG64)VT_HC_PING & 0xFFULL);
+    const BOOLEAN bHvOk =
+        (VtInvokeProbeOnExpandedStack(UserVar, &hvInput) == VT_HYPERVISOR_SIGNATURE) ? TRUE : FALSE;
+
+    const ULONG64 kProbeNonce = 0x1337C0DE55AA1234ULL;
+    VT_HYPERCALL_INPUT plInput = {};
+    plInput.Flags = (VT_HYPERCALL_KEY << 8) | ((ULONG64)VT_HC_PAYLOAD_PING & 0xFFULL);
+    plInput.Args[0] = kProbeNonce;
+    const ULONG64 pong = VtInvokeProbeOnExpandedStack(UserVar, &plInput);
+    const BOOLEAN bPayloadOk = (pong == (PAYLOAD_PONG_MAGIC ^ kProbeNonce)) ? TRUE : FALSE;
+
+    if (OutHvOk)
+        *OutHvOk = bHvOk;
+    if (OutPayloadOk)
+        *OutPayloadOk = bPayloadOk;
+    if (OutPong)
+        *OutPong = pong;
+
+    if (!bHvOk && !bPayloadOk)
+        return FALSE;
+
+    InterlockedExchange(&s_bVtActive, 1);
+    if (bPayloadOk)
+        InterlockedExchange(&s_bPayloadResident, 1);
+
+    return TRUE;
 }
 
 BOOLEAN VtEngine::IsActive(VOID)
@@ -2006,13 +2106,33 @@ BOOLEAN VtEngine::SetPayloadMode(_In_ ULONG64 Kind, _In_ ULONG64 Mode)
 
 BOOLEAN VtEngine::Initialize(_In_opt_ PMACHENIKE_KERNEL_INTERFACE UserVar, _In_ ULONG BootFlags)
 {
-    UNREFERENCED_PARAMETER(UserVar);
     InterlockedExchange(&s_bVtActive, 0);
     InterlockedExchange(&s_bPayloadResident, 0);
     KeInitializeSpinLock(&s_VtHookEventCallbackLock);
     RtlZeroMemory(s_VtHookEventCallbacks, sizeof(s_VtHookEventCallbacks));
     InterlockedExchange(&s_VtHookEventCallbackCount, 0);
     s_VtHookEventAfterSeq = 0;
+    InterlockedExchangePointer(&s_VtHookEventPollThread, NULL);
+    InterlockedExchange(&s_VtHookEventCallbackInFlight, 0);
+    // 手工初始化 FAST_MUTEX 与 KEVENT（全部走动态函数表，严守 Zero IAT，禁止调静态导入 KeInitializeEvent 的宏）
+    PMACHENIKE_KERNEL_INTERFACE iface = UserVar ? UserVar : g_pGlobalUserVar;
+    if (iface && iface->Func.KeInitializeEvent)
+    {
+        RtlZeroMemory(&s_VtHookEventPollMutex, sizeof(s_VtHookEventPollMutex));
+        s_VtHookEventPollMutex.Count = 1;
+        s_VtHookEventPollMutex.Owner = NULL;
+        s_VtHookEventPollMutex.Contention = 0;
+        iface->Func.KeInitializeEvent(&s_VtHookEventPollMutex.Event, SynchronizationEvent, FALSE);
+        InterlockedExchange(&s_VtHookEventPollMutexReady, 1);
+
+        iface->Func.KeInitializeEvent(&s_VtHookEventCallbackDrainedEvent, NotificationEvent, TRUE);
+        InterlockedExchange(&s_VtHookEventDrainedEventReady, 1);
+    }
+    else
+    {
+        InterlockedExchange(&s_VtHookEventPollMutexReady, 0);
+        InterlockedExchange(&s_VtHookEventDrainedEventReady, 0);
+    }
     InterlockedExchange(&s_VtHookEventCallbackLockReady, 1);
 
     if ((BootFlags & DRV_BOOT_FLAG_ENABLE_VT) == 0)
@@ -2021,21 +2141,13 @@ BOOLEAN VtEngine::Initialize(_In_opt_ PMACHENIKE_KERNEL_INTERFACE UserVar, _In_ 
         return FALSE;
     }
 
-    const BOOLEAN bHvOk = PingHv();
+    BOOLEAN bHvOk = FALSE;
+    BOOLEAN bPayloadOk = FALSE;
     ULONG64 pong = 0;
-    const ULONG64 kProbeNonce = 0x1337C0DE55AA1234ULL;
-    const BOOLEAN bPayloadOk = PingPayload(kProbeNonce, &pong);
-
-    if (!bHvOk && !bPayloadOk)
+    if (!ProbeHypervisorActive(UserVar, &bHvOk, &bPayloadOk, &pong))
     {
         DBG("[*] VtEngine::Initialize: VT hypervisor not detected on current CPU, falling back to native System PTE engine.");
         return FALSE;
-    }
-
-    InterlockedExchange(&s_bVtActive, 1);
-    if (bPayloadOk)
-    {
-        InterlockedExchange(&s_bPayloadResident, 1);
     }
 
     DBG("[+] VtEngine::Initialize: VT Hypervisor active (Arch=%s, HvPing=%d, ResidentPayload=%d, Pong=0x%016llX)",
@@ -2058,7 +2170,17 @@ VOID VtEngine::Cleanup(_In_opt_ PMACHENIKE_KERNEL_INTERFACE UserVar)
         RtlZeroMemory(s_VtHookEventCallbacks, sizeof(s_VtHookEventCallbacks));
         InterlockedExchange(&s_VtHookEventCallbackCount, 0);
         KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
+        PMACHENIKE_KERNEL_INTERFACE iface = UserVar ? UserVar : g_pGlobalUserVar;
+        if (InterlockedCompareExchange(&s_VtHookEventDrainedEventReady, 0, 0) != 0 &&
+            iface && iface->Func.KeWaitForSingleObject &&
+            __readcr8() <= APC_LEVEL &&
+            KeGetCurrentThread() != InterlockedCompareExchangePointer(&s_VtHookEventPollThread, NULL, NULL))
+        {
+            iface->Func.KeWaitForSingleObject(&s_VtHookEventCallbackDrainedEvent, Executive, KernelMode, FALSE, NULL);
+        }
         InterlockedExchange(&s_VtHookEventCallbackLockReady, 0);
+        InterlockedExchange(&s_VtHookEventPollMutexReady, 0);
+        InterlockedExchange(&s_VtHookEventDrainedEventReady, 0);
     }
     CleanupNotepadNptTest();
     if (s_HookToShellcodeProcess)
@@ -2131,6 +2253,56 @@ ULONG64 VtEngine::WriteVirtualMemory(_In_ ULONG64 Cr3, _In_ ULONG64 Va, _In_read
     return RawHypercall(VT_HC_WRITE_VIRT_MEM, Cr3, Va, (ULONG64)Buffer, (ULONG64)Size);
 }
 
+typedef struct _VT_IPI_HYPERCALL_CTX
+{
+    VT_HYPERCALL_CODE Code;
+    ULONG64 Arg0;
+    ULONG64 Arg1;
+    ULONG64 Arg2;
+    ULONG64 Arg3;
+    volatile LONG AnySuccess;
+    volatile LONG AllSuccess;
+} VT_IPI_HYPERCALL_CTX, *PVT_IPI_HYPERCALL_CTX;
+
+static ULONG_PTR NTAPI VtIpiHypercallWorker(_In_ ULONG_PTR Context)
+{
+    PVT_IPI_HYPERCALL_CTX ctx = (PVT_IPI_HYPERCALL_CTX)Context;
+    if (!ctx)
+        return 0;
+    const ULONG64 r = VtEngine::RawHypercall(ctx->Code, ctx->Arg0, ctx->Arg1, ctx->Arg2, ctx->Arg3);
+    if (r != 0)
+        InterlockedExchange(&ctx->AnySuccess, 1);
+    else
+        InterlockedExchange(&ctx->AllSuccess, 0);
+    return 0;
+}
+
+static BOOLEAN VtBroadcastHypercallAllCpus(_In_ VT_HYPERCALL_CODE Code,
+                                           _In_ ULONG64 Arg0,
+                                           _In_ ULONG64 Arg1,
+                                           _In_ ULONG64 Arg2,
+                                           _In_ ULONG64 Arg3,
+                                           _In_ BOOLEAN RequireAll)
+{
+    if (g_pGlobalUserVar &&
+        g_pGlobalUserVar->Func.KeIpiGenericCall &&
+        __readcr8() <= DISPATCH_LEVEL)
+    {
+        VT_IPI_HYPERCALL_CTX ctx = {};
+        ctx.Code = Code;
+        ctx.Arg0 = Arg0;
+        ctx.Arg1 = Arg1;
+        ctx.Arg2 = Arg2;
+        ctx.Arg3 = Arg3;
+        ctx.AnySuccess = 0;
+        ctx.AllSuccess = 1;
+        g_pGlobalUserVar->Func.KeIpiGenericCall(VtIpiHypercallWorker, (ULONG_PTR)&ctx);
+        return RequireAll ? (ctx.AllSuccess != 0 ? TRUE : FALSE)
+                          : (ctx.AnySuccess != 0 ? TRUE : FALSE);
+    }
+    return (VtEngine::RawHypercall(Code, Arg0, Arg1, Arg2, Arg3) != 0) ? TRUE : FALSE;
+}
+
 BOOLEAN VtEngine::EhInstall(_In_ ULONG64 Process, _In_ ULONG64 Va, _In_ BOOLEAN FullZero, _In_ ULONG ViewMode)
 {
     if (!IsActive() || !Va)
@@ -2144,7 +2316,12 @@ BOOLEAN VtEngine::EhInstall(_In_ ULONG64 Process, _In_ ULONG64 Va, _In_ BOOLEAN 
     const ULONG64 flags = (FullZero ? 1ULL : 0ULL) |
                           (ViewMode == VT_EH_VIEW_EXEC_ORIGINAL_READ_SHADOW ? 2ULL : 0ULL) |
                           (ViewMode == VT_EH_VIEW_EXEC_SHADOW_READ_ZERO ? 4ULL : 0ULL);
-    return (RawHypercall(VT_HC_EH_INSTALL, Process, Va, flags) != 0) ? TRUE : FALSE;
+    if (!VtBroadcastHypercallAllCpus(VT_HC_EH_INSTALL, Process, Va, flags, 0, TRUE))
+    {
+        (VOID)VtBroadcastHypercallAllCpus(VT_HC_EH_REMOVE, Process, Va, 0, 0, FALSE);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 BOOLEAN VtEngine::EhRemove(_In_ ULONG64 Process, _In_ ULONG64 Va)
@@ -2153,7 +2330,7 @@ BOOLEAN VtEngine::EhRemove(_In_ ULONG64 Process, _In_ ULONG64 Va)
     {
         return FALSE;
     }
-    return (RawHypercall(VT_HC_EH_REMOVE, Process, Va) != 0) ? TRUE : FALSE;
+    return VtBroadcastHypercallAllCpus(VT_HC_EH_REMOVE, Process, Va, 0, 0, FALSE);
 }
 
 BOOLEAN VtEngine::EhEnable(_In_ ULONG64 Process, _In_ ULONG64 Va)
@@ -2162,7 +2339,7 @@ BOOLEAN VtEngine::EhEnable(_In_ ULONG64 Process, _In_ ULONG64 Va)
     {
         return FALSE;
     }
-    return (RawHypercall(VT_HC_EH_ENABLE, Process, Va) != 0) ? TRUE : FALSE;
+    return VtBroadcastHypercallAllCpus(VT_HC_EH_ENABLE, Process, Va, 0, 0, TRUE);
 }
 
 BOOLEAN VtEngine::EhDisable(_In_ ULONG64 Process, _In_ ULONG64 Va)
@@ -2171,7 +2348,7 @@ BOOLEAN VtEngine::EhDisable(_In_ ULONG64 Process, _In_ ULONG64 Va)
     {
         return FALSE;
     }
-    return (RawHypercall(VT_HC_EH_DISABLE, Process, Va) != 0) ? TRUE : FALSE;
+    return VtBroadcastHypercallAllCpus(VT_HC_EH_DISABLE, Process, Va, 0, 0, FALSE);
 }
 
 BOOLEAN VtEngine::EhWrite(_In_ ULONG64 Process, _In_ ULONG64 Va, _In_ const VOID *Buffer, _In_ ULONG64 Size)
@@ -2198,7 +2375,7 @@ BOOLEAN VtEngine::EhRemoveAllByProcess(_In_ ULONG64 Process)
     {
         return FALSE;
     }
-    return (RawHypercall(VT_HC_EH_REMOVE_ALL_BY_PROCESS, Process) != 0) ? TRUE : FALSE;
+    return VtBroadcastHypercallAllCpus(VT_HC_EH_REMOVE_ALL_BY_PROCESS, Process, 0, 0, 0, FALSE);
 }
 
 BOOLEAN VtEngine::InstallShellcodeDualView(_In_ ULONG64 Process,
@@ -3085,6 +3262,12 @@ VOID VtEngine::CleanupNotepadNptTest(VOID)
         }
         else
         {
+            // 进程退出前必须拆除 Hypervisor 侧全部物理 PFN 双视图映射（不访问用户态 VA），
+            // 防止 Windows 回收物理页并重新分配给其他进程后引发跨进程视图污染。
+            if (IsActive())
+            {
+                (VOID)EhRemoveAllByProcess(process);
+            }
             s_NotepadShellcodeDataBase = 0;
             s_NotepadShellcodeDataSize = 0;
             s_NotepadShellcodeBase = 0;
@@ -3334,7 +3517,7 @@ BOOLEAN VtEngine::RegisterVmcallHookEventCallback(
     _In_ PFN_VT_VMCALL_HOOK_EVENT_CALLBACK Callback,
     _In_opt_ PVOID Context)
 {
-    if (!CallbackId || !Callback || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+    if (!CallbackId || !Callback || __readcr8() != PASSIVE_LEVEL ||
         !IsActive() || !IsPayloadResident() ||
         InterlockedCompareExchange(&s_VtHookEventCallbackLockReady, 0, 0) == 0)
     {
@@ -3351,6 +3534,7 @@ BOOLEAN VtEngine::RegisterVmcallHookEventCallback(
         {
             entry.Callback = Callback;
             entry.Context = Context;
+            entry.PendingRemove = FALSE;
             KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
             return TRUE;
         }
@@ -3374,14 +3558,22 @@ BOOLEAN VtEngine::RegisterVmcallHookEventCallback(
     s_VtHookEventCallbacks[freeIndex].CallbackId = CallbackId;
     s_VtHookEventCallbacks[freeIndex].Callback = Callback;
     s_VtHookEventCallbacks[freeIndex].Context = Context;
+    s_VtHookEventCallbacks[freeIndex].PendingRemove = FALSE;
     InterlockedIncrement(&s_VtHookEventCallbackCount);
     KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
 
     if (previousCount == 0 && !VtSetVmcallHookEventState(TRUE))
     {
+        // 仅在原槽位仍归属本次注册时精确回滚，防止并发篡改他人槽位或使计数下溢为 -1。
         KeAcquireSpinLock(&s_VtHookEventCallbackLock, &oldIrql);
-        RtlZeroMemory(&s_VtHookEventCallbacks[freeIndex], sizeof(s_VtHookEventCallbacks[freeIndex]));
-        InterlockedDecrement(&s_VtHookEventCallbackCount);
+        if (s_VtHookEventCallbacks[freeIndex].CallbackId == CallbackId &&
+            s_VtHookEventCallbacks[freeIndex].Callback == Callback &&
+            s_VtHookEventCallbacks[freeIndex].Context == Context)
+        {
+            RtlZeroMemory(&s_VtHookEventCallbacks[freeIndex], sizeof(s_VtHookEventCallbacks[freeIndex]));
+            if (InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) > 0)
+                InterlockedDecrement(&s_VtHookEventCallbackCount);
+        }
         KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
         return FALSE;
     }
@@ -3390,41 +3582,76 @@ BOOLEAN VtEngine::RegisterVmcallHookEventCallback(
 
 BOOLEAN VtEngine::UnregisterVmcallHookEventCallback(_In_ ULONG CallbackId)
 {
-    if (!CallbackId || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+    if (!CallbackId || __readcr8() != PASSIVE_LEVEL ||
         InterlockedCompareExchange(&s_VtHookEventCallbackLockReady, 0, 0) == 0)
     {
         return FALSE;
     }
 
+    const BOOLEAN inPollThread =
+        (KeGetCurrentThread() == InterlockedCompareExchangePointer(&s_VtHookEventPollThread, NULL, NULL));
+
     BOOLEAN removed = FALSE;
+    BOOLEAN disable = FALSE;
     KIRQL oldIrql;
     KeAcquireSpinLock(&s_VtHookEventCallbackLock, &oldIrql);
     for (ULONG i = 0; i < kVtHookEventCallbackCapacity; ++i)
     {
         auto& entry = s_VtHookEventCallbacks[i];
-        if (entry.CallbackId == CallbackId && entry.Callback)
+        if (entry.CallbackId == CallbackId && entry.Callback && !entry.PendingRemove)
         {
-            RtlZeroMemory(&entry, sizeof(entry));
-            InterlockedDecrement(&s_VtHookEventCallbackCount);
-            removed = TRUE;
+            if (inPollThread)
+            {
+                // 回调内自注销：仅标 PendingRemove，待本轮 PollVmcallHookEvents 结束安全摘除，杜绝死锁。
+                entry.PendingRemove = TRUE;
+                removed = TRUE;
+            }
+            else
+            {
+                RtlZeroMemory(&entry, sizeof(entry));
+                if (InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) > 0)
+                    InterlockedDecrement(&s_VtHookEventCallbackCount);
+                removed = TRUE;
+            }
             break;
         }
     }
-    const BOOLEAN disable = (InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) == 0);
+    if (!inPollThread)
+        disable = (InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) == 0);
     KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
 
-    if (disable && IsActive() && IsPayloadResident())
-        return removed && VtSetVmcallHookEventState(FALSE);
+    if (!inPollThread)
+    {
+        // 等待当前在飞回调彻底返回后再返回注销调用方，根除并发注销 UAF。
+        if (InterlockedCompareExchange(&s_VtHookEventDrainedEventReady, 0, 0) != 0 &&
+            g_pGlobalUserVar && g_pGlobalUserVar->Func.KeWaitForSingleObject)
+        {
+            g_pGlobalUserVar->Func.KeWaitForSingleObject(
+                &s_VtHookEventCallbackDrainedEvent, Executive, KernelMode, FALSE, NULL);
+        }
+        if (disable && IsActive() && IsPayloadResident())
+            return removed && VtSetVmcallHookEventState(FALSE);
+    }
     return removed;
 }
 
 ULONG VtEngine::PollVmcallHookEvents(VOID)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !IsActive() || !IsPayloadResident() ||
+    if (__readcr8() != PASSIVE_LEVEL || !IsActive() || !IsPayloadResident() ||
+        InterlockedCompareExchange(&s_VtHookEventCallbackLockReady, 0, 0) == 0 ||
         InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) == 0)
     {
         return 0;
     }
+
+    const BOOLEAN hasPollMutex =
+        (InterlockedCompareExchange(&s_VtHookEventPollMutexReady, 0, 0) != 0 &&
+         g_pGlobalUserVar && g_pGlobalUserVar->Func.ExAcquireFastMutex &&
+         g_pGlobalUserVar->Func.ExReleaseFastMutex);
+    if (hasPollMutex)
+        g_pGlobalUserVar->Func.ExAcquireFastMutex(&s_VtHookEventPollMutex);
+
+    InterlockedExchangePointer(&s_VtHookEventPollThread, KeGetCurrentThread());
 
     VT_DBG_EVENT_POLL_REQ request = {};
     request.Header.Magic = VT_DBG_MAGIC;
@@ -3447,12 +3674,23 @@ ULONG VtEngine::PollVmcallHookEvents(VOID)
         s_VtHookEventPollBuffer.Response.Header.Status != 0 ||
         s_VtHookEventPollBuffer.Response.Count > kVtHookEventPollCapacity)
     {
+        InterlockedExchangePointer(&s_VtHookEventPollThread, NULL);
+        if (hasPollMutex)
+            g_pGlobalUserVar->Func.ExReleaseFastMutex(&s_VtHookEventPollMutex);
         return 0;
     }
 
     const ULONG count = s_VtHookEventPollBuffer.Response.Count;
-    if (s_VtHookEventPollBuffer.Response.NextSeq)
+    if (count > 0)
+    {
+        const ULONG64 lastSeq = s_VtHookEventPollBuffer.Events[count - 1].Sequence;
+        if (lastSeq > s_VtHookEventAfterSeq)
+            s_VtHookEventAfterSeq = lastSeq;
+    }
+    else if (s_VtHookEventPollBuffer.Response.NextSeq > s_VtHookEventAfterSeq + 1)
+    {
         s_VtHookEventAfterSeq = s_VtHookEventPollBuffer.Response.NextSeq - 1;
+    }
 
     VT_HOOK_EVENT_CALLBACK_ENTRY callbacks[kVtHookEventCallbackCapacity] = {};
     ULONG callbackCount = 0;
@@ -3460,45 +3698,94 @@ ULONG VtEngine::PollVmcallHookEvents(VOID)
     KeAcquireSpinLock(&s_VtHookEventCallbackLock, &oldIrql);
     for (ULONG i = 0; i < kVtHookEventCallbackCapacity; ++i)
     {
-        if (s_VtHookEventCallbacks[i].Callback && callbackCount < kVtHookEventCallbackCapacity)
+        if (s_VtHookEventCallbacks[i].Callback &&
+            !s_VtHookEventCallbacks[i].PendingRemove &&
+            callbackCount < kVtHookEventCallbackCapacity)
+        {
             callbacks[callbackCount++] = s_VtHookEventCallbacks[i];
+        }
+    }
+    if (callbackCount > 0)
+    {
+        if (InterlockedIncrement(&s_VtHookEventCallbackInFlight) == 1 &&
+            InterlockedCompareExchange(&s_VtHookEventDrainedEventReady, 0, 0) != 0 &&
+            g_pGlobalUserVar && g_pGlobalUserVar->Func.KeClearEvent)
+        {
+            g_pGlobalUserVar->Func.KeClearEvent(&s_VtHookEventCallbackDrainedEvent);
+        }
     }
     KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
 
     ULONG dispatched = 0;
-    for (ULONG i = 0; i < count; ++i)
+    if (callbackCount > 0)
     {
-        const VT_DBG_EVENT& source = s_VtHookEventPollBuffer.Events[i];
-        if (source.Type != VT_DBG_EVT_VMCALL_HOOK || !source.WatchId)
-            continue;
-
-        VT_VMCALL_HOOK_EVENT event = {};
-        event.Sequence = source.Sequence;
-        event.Tsc = source.Tsc;
-        event.Cpu = source.Cpu;
-        event.CallbackId = (ULONG)source.WatchId;
-        event.GuestCr3 = source.Cr3;
-        event.GuestRip = source.Rip;
-        event.GuestRsp = source.Rsp;
-        event.TargetVa = source.Gla;
-        event.TrampolineVa = source.Gpa;
-        event.TargetResumeVa = source.Qualification;
-        event.Rax = source.Rax;
-        event.Rcx = source.Rcx;
-        event.Rdx = source.Rdx;
-        event.R8 = source.R8;
-        event.R9 = source.R9;
-
-        for (ULONG j = 0; j < callbackCount; ++j)
+        for (ULONG i = 0; i < count; ++i)
         {
-            if (callbacks[j].CallbackId == event.CallbackId && callbacks[j].Callback)
+            const VT_DBG_EVENT& source = s_VtHookEventPollBuffer.Events[i];
+            if (source.Type != VT_DBG_EVT_VMCALL_HOOK || !source.WatchId)
+                continue;
+
+            VT_VMCALL_HOOK_EVENT event = {};
+            event.Sequence = source.Sequence;
+            event.Tsc = source.Tsc;
+            event.Cpu = source.Cpu;
+            event.CallbackId = (ULONG)source.WatchId;
+            event.GuestCr3 = source.Cr3;
+            event.GuestRip = source.Rip;
+            event.GuestRsp = source.Rsp;
+            event.TargetVa = source.Gla;
+            event.TrampolineVa = source.Gpa;
+            event.TargetResumeVa = source.Qualification;
+            event.Rax = source.Rax;
+            event.Rcx = source.Rcx;
+            event.Rdx = source.Rdx;
+            event.R8 = source.R8;
+            event.R9 = source.R9;
+
+            for (ULONG j = 0; j < callbackCount; ++j)
             {
-                callbacks[j].Callback(&event, callbacks[j].Context);
-                ++dispatched;
-                break;
+                if (callbacks[j].CallbackId == event.CallbackId && callbacks[j].Callback)
+                {
+                    callbacks[j].Callback(&event, callbacks[j].Context);
+                    ++dispatched;
+                    break;
+                }
             }
         }
+
+        if (InterlockedDecrement(&s_VtHookEventCallbackInFlight) == 0 &&
+            InterlockedCompareExchange(&s_VtHookEventDrainedEventReady, 0, 0) != 0 &&
+            g_pGlobalUserVar && g_pGlobalUserVar->Func.KeSetEvent)
+        {
+            g_pGlobalUserVar->Func.KeSetEvent(&s_VtHookEventCallbackDrainedEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
+
+    // 清理本轮回调期间标记为 PendingRemove 的延迟注销槽位
+    BOOLEAN disableAfterPoll = FALSE;
+    BOOLEAN removedPending = FALSE;
+    KeAcquireSpinLock(&s_VtHookEventCallbackLock, &oldIrql);
+    for (ULONG i = 0; i < kVtHookEventCallbackCapacity; ++i)
+    {
+        if (s_VtHookEventCallbacks[i].Callback && s_VtHookEventCallbacks[i].PendingRemove)
+        {
+            RtlZeroMemory(&s_VtHookEventCallbacks[i], sizeof(s_VtHookEventCallbacks[i]));
+            if (InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) > 0)
+                InterlockedDecrement(&s_VtHookEventCallbackCount);
+            removedPending = TRUE;
+        }
+    }
+    if (removedPending)
+        disableAfterPoll = (InterlockedCompareExchange(&s_VtHookEventCallbackCount, 0, 0) == 0);
+    KeReleaseSpinLock(&s_VtHookEventCallbackLock, oldIrql);
+
+    InterlockedExchangePointer(&s_VtHookEventPollThread, NULL);
+    if (hasPollMutex)
+        g_pGlobalUserVar->Func.ExReleaseFastMutex(&s_VtHookEventPollMutex);
+
+    if (disableAfterPoll && IsActive() && IsPayloadResident())
+        (VOID)VtSetVmcallHookEventState(FALSE);
+
     return dispatched;
 }
 

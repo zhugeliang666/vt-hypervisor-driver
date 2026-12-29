@@ -1,7 +1,13 @@
 # Machenike VMCALL Hook 驱动接口与内核回调架构设计规范
 
-- **状态**: 设计就绪 (Ready for Implementation)
-- **目标模块**: `Core/DriverCore`、`Stealth/VtEngine`、`vt/VtResidentPayload/hooks/vtcall-hook`
+> [!WARNING]
+> **当前实现状态说明**：本文档描述的“Ring -1 原位同步回弹 + `ReturnStubVa`”方案（含 `VT_VMCALL_HOOK_REQUEST`、`HOOK_REGISTER_CONTEXT`、`PFN_MACHENIKE_HOOK_CALLBACK`、`VtEngine::VmcallHook::{Install, Uninstall, SetState}`）**未在源码中落地**。实际实现已演进为**延迟事件队列轮询模型**（见 `ADR-0179`）：
+> - Hypercall 枚举保留 `VT_HC_ADD_VMCALL_HOOK = 52`（`Stealth/VtEngine.h:74`）；
+> - 驱动侧接口为 `VtEngine::RegisterVmcallHookEventCallback`、`VtEngine::UnregisterVmcallHookEventCallback`、`VtEngine::PollVmcallHookEvents`（`Stealth/VtEngine.h:441-460`，仅限 `PASSIVE_LEVEL`，由 `Core/DriverCore.cpp:1081` 维护工作项轮询触发）；
+> - Ring -1 仅入队固定宽度事件，不改写 `VMCS_GUEST_RIP`/`VMCS_GUEST_RSP` 同步回弹执行回调。
+
+- **状态**: 历史设计草案（已被延迟事件队列模型替代，见上方说明）
+- **目标模块**: `Core/DriverCore`、`Stealth/VtEngine`、`vt/VtResidentPayload/hooks/vtcall-hook.{h,cpp}`
 - **对齐架构**: x64 (AMD SVM / Intel VT-x)
 
 ---

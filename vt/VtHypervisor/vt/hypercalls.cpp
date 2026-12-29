@@ -1,4 +1,5 @@
 ﻿#include "../base.h"
+#include "../../common/vt_abi.h"
 #include "vtcall-hook.h"
 #include "ept-hook.h"
 #include "hypercalls.h"
@@ -674,14 +675,18 @@ void get_pool_blocks(vcpu* const cpu) {
 
   if (Util::IsPoolManagerInit && out_gva && max) {
     auto temp = Util::Pools.ActiveListHead.Flink;
-    while (temp != &Util::Pools.ActiveListHead && written < max) {
+    uint64_t steps = 0;
+    constexpr uint64_t kMaxWalkSteps = 4096;
+    while (temp && temp != &Util::Pools.ActiveListHead && written < max && steps < kMaxWalkSteps) {
+      ++steps;
       auto entry = CONTAINING_RECORD(temp, Util::POOL_ENTRY, ListEntry);
-      auto rec_host = (pool_block_record*)gva2hva(out_gva + written);
-      if (!rec_host) break;
-      rec_host->va    = (uint64_t)entry->VritualAddress;
-      rec_host->bytes = entry->NumberOfBytes;
-      rec_host->tag   = entry->Source;
-      rec_host->flags = entry->UsedIndependent ? 0x00000001u : 0x00000002u;
+      pool_block_record rec = {};
+      rec.va    = (uint64_t)entry->VritualAddress;
+      rec.bytes = entry->NumberOfBytes;
+      rec.tag   = entry->Source;
+      rec.flags = entry->UsedIndependent ? 0x00000001u : 0x00000002u;
+      if (write_guest_virtual_memory(out_gva + written, &rec, sizeof(rec)) != sizeof(rec))
+        break;
       written++;
       temp = temp->Flink;
     }
@@ -726,20 +731,20 @@ void hide_pfn_list(vcpu* const cpu) {
 
   auto const dummy_pfn = cpu->ept.dummy_page_pfn;
 
-  // Walk array page-by-page: one gva2hva per chunk of consecutive PFNs
-  // that share a 4K page, instead of per-PFN.
+  // 使用跨页安全拷贝按小批读取 PFN 数组，避免页尾不足 8 字节时 room==0 死循环及裸解引用 gva2hva
+  uint64_t batch[64] = {};
   uint64_t idx = 0;
   while (idx < count) {
-    uint64_t const chunk_gva = (uint64_t)(pfn_array_gva + idx);
-    auto const chunk_hva = (uint64_t*)gva2hva(reinterpret_cast<void*>(chunk_gva));
-    if (!chunk_hva) break;
+    uint64_t const this_chunk = (count - idx < 64) ? (count - idx) : 64;
+    size_t const bytes_needed = static_cast<size_t>(this_chunk * sizeof(uint64_t));
+    size_t const bytes_read = read_guest_virtual_memory(
+      reinterpret_cast<void*>(pfn_array_gva + idx), batch, bytes_needed);
+    uint64_t const valid_count = bytes_read / sizeof(uint64_t);
+    if (valid_count == 0)
+      break;
 
-    uint64_t const page_off = chunk_gva & 0xFFFull;
-    uint64_t const room     = (PAGE_SIZE - page_off) / sizeof(uint64_t);
-    uint64_t const this_chunk = (count - idx < room) ? (count - idx) : room;
-
-    for (uint64_t k = 0; k < this_chunk; k++) {
-      uint64_t const pfn = chunk_hva[k];
+    for (uint64_t k = 0; k < valid_count; k++) {
+      uint64_t const pfn = batch[k];
       if (!pfn) continue;
       auto const pte = get_ept_pte(cpu->ept, pfn << 12, true);
       if (!pte) {
@@ -749,7 +754,9 @@ void hide_pfn_list(vcpu* const cpu) {
       pte->page_frame_number = dummy_pfn;
       hidden++;
     }
-    idx += this_chunk;
+    idx += valid_count;
+    if (valid_count < this_chunk)
+      break;
   }
 
   _InterlockedExchangeAdd64((volatile LONG64*)&g_ghv->diag_hide_pte_total, (LONG64)count);
@@ -757,6 +764,49 @@ void hide_pfn_list(vcpu* const cpu) {
   vmx_invept(invept_all_context, {});
 
   cpu->ctx->rax = hidden;
+  skip_instruction();
+}
+
+void unhide_pfn_list(vcpu* const cpu) {
+  auto const pfn_array_gva = reinterpret_cast<uint64_t*>(cpu->ctx->rcx);
+  uint64_t count = cpu->ctx->rdx;
+  uint64_t restored = 0;
+
+  if (!pfn_array_gva || !count) {
+    cpu->ctx->rax = 0;
+    skip_instruction();
+    return;
+  }
+
+  if (count > hypervisor::pending_hide_capacity)
+    count = hypervisor::pending_hide_capacity;
+
+  uint64_t batch[64] = {};
+  uint64_t idx = 0;
+  while (idx < count) {
+    uint64_t const this_chunk = (count - idx < 64) ? (count - idx) : 64;
+    size_t const bytes_needed = static_cast<size_t>(this_chunk * sizeof(uint64_t));
+    size_t const bytes_read = read_guest_virtual_memory(
+      reinterpret_cast<void*>(pfn_array_gva + idx), batch, bytes_needed);
+    uint64_t const valid_count = bytes_read / sizeof(uint64_t);
+    if (valid_count == 0)
+      break;
+
+    for (uint64_t k = 0; k < valid_count; k++) {
+      uint64_t const pfn = batch[k];
+      if (!pfn) continue;
+      auto const pte = get_ept_pte(cpu->ept, pfn << 12, false);
+      if (pte)
+        pte->page_frame_number = pfn;
+      restored++;
+    }
+    idx += valid_count;
+    if (valid_count < this_chunk)
+      break;
+  }
+
+  vmx_invept(invept_all_context, {});
+  cpu->ctx->rax = restored;
   skip_instruction();
 }
 
@@ -1053,7 +1103,7 @@ void get_resident_hv_diag(vcpu* const cpu) {
 
   record.magic = resident_hv_diag_magic;
   record.size = sizeof(record);
-  record.version = 24;
+  record.version = MAPCTL_HV_DIAG_LAYOUT_VERSION;
   record.current_vcpu = current_index;
   record.vcpu_count = g_ghv->vcpu_count;
   record.ghv_ptr = (uint64_t)g_ghv;
@@ -1067,7 +1117,7 @@ void get_resident_hv_diag(vcpu* const cpu) {
   record.handle_vm_exit_ptr = (uint64_t)handle_vm_exit;
   record.image_base = gamevt_image_base;
   record.driver_unload = gamevt_driver_unload;
-  record.flags = 1;
+  record.flags = MAPCTL_HV_DIAG_FLAG_INTEL_VMX;
   record.ghv_off_kpcr_prcb_offset = offsetof(hypervisor, kpcr_pcrb_offset);
   record.ghv_off_kprcb_current_thread_offset = offsetof(hypervisor, kprcb_current_thread_offset);
   record.ghv_off_kthread_apc_state_offset = offsetof(hypervisor, kthread_apc_state_offset);
@@ -1289,6 +1339,11 @@ void set_host_rsp(vcpu* const cpu) {
   }
 
   vmx_vmwrite(VMCS_HOST_RSP, new_rsp);
+  {
+    auto const high = (new_rsp + 16ull) & ~0xFull;
+    cpu->active_host_stack_high = high;
+    cpu->active_host_stack_low = (high > host_stack_size) ? (high - host_stack_size) : 0;
+  }
   cpu->ctx->rax = old_rsp;
   skip_instruction();
 }
@@ -1493,28 +1548,9 @@ void disable_cr3_monitor_check_thread(vcpu* cpu)
 void cr3_monitor_jmp(vcpu* cpu)
 {
     auto const rip = cpu->ctx->rcx;
-    auto process = current_guest_eprocess();
-    auto thread = current_guest_ethread();
-    remove_cr3_monitor_thread((uint64_t)process, (uint64_t)thread);
     vmx_vmwrite(VMCS_GUEST_CR3, g_ghv->g_cr3_monitor.real_cr3.flags);
     cpu->ctx->rax = 0;
     vmx_vmwrite(VMCS_GUEST_RIP, rip);
-}
-
-void add_cr3_monitor_thread_s(vcpu* cpu)
-{
-    auto const process = cpu->ctx->rcx;
-	auto const thread = cpu->ctx->rdx;
-	add_cr3_monitor_thread(process, thread);
-	skip_instruction();
-}
-
-void remove_cr3_monitor_thread_s(vcpu* cpu)
-{
-    auto const process = cpu->ctx->rcx;
-    auto const thread = cpu->ctx->rdx;
-    remove_cr3_monitor_thread(process, thread);
-    skip_instruction();
 }
 
 void active_cr3_monitor_data_region(vcpu* cpu)
@@ -1575,36 +1611,6 @@ void install_breakpoint_hook(vcpu* cpu)
 
     skip_instruction();
 
-}
-
-void remove_breakpoint_hook(vcpu* cpu)
-{
-
-    auto const cr3 = cpu->ctx->rcx;
-    auto const origin_va = cpu->ctx->rdx;
-
-    remove_bp_hook(cpu->ept, cr3, origin_va);
-
-    skip_instruction();
-
-}
-void add_protect_process(vcpu* cpu)
-{
-    auto const process = cpu->ctx->rcx;
-    hv::add_protect_process(process);
-    skip_instruction();
-
-
- 
-}
-
-void remove_protect_process(vcpu* cpu)
-{
-    auto const process = cpu->ctx->rcx;
-
-    hv::remove_protect_process(process);
-
-    skip_instruction();
 }
 
 void start_get_game_cr3(vcpu* cpu)
@@ -1690,46 +1696,6 @@ void add_cr3_map(vcpu* cpu)
 	skip_instruction();
 }
 
-void add_cr3_map_by_user_mode(vcpu* cpu) {
-
-    g_ghv->g_cr3_map.is_open = false;
-
-    ULONG64 const src_cr3 = 0;
-    ULONG64 const dst_cr3 = current_guest_cr3().flags;
-    ULONG64 const process = (ULONG64)current_guest_eprocess();
-    ULONG64 address = cpu->ctx->r10;
-    ULONG64 const pml4e_index = (address >> 39) & 0x1ff;;
-
-
-    void* fake_cr3_va = gva2hva((void*)g_ghv->g_cr3_map.pml4e);
-
-    ULONG64 dst_cr3_pa = dst_cr3 & ~0xFFF;
-    void* dst_cr3_va = host_physical_memory_base + dst_cr3_pa;
-
-    memcpy(fake_cr3_va, (void*)dst_cr3_va, PAGE_SIZE);
-
-    auto fake_cr3_pa = gva2gpa(g_ghv->g_cr3_map.pml4e);
-    cr3 fake_cr3;
-    fake_cr3.flags = dst_cr3;
-    fake_cr3.address_of_page_directory = fake_cr3_pa >> 12;
-
-
-
-
-    g_ghv->g_cr3_map.srcCr3.flags = src_cr3;
-    g_ghv->g_cr3_map.dstCr3.flags = dst_cr3;
-    g_ghv->g_cr3_map.fakeCr3.flags = fake_cr3.flags;
-    g_ghv->g_cr3_map.process = (PEPROCESS)process;
-    g_ghv->g_cr3_map.pml4e_index = pml4e_index;
-
-    g_ghv->g_cr3_map.is_open = true;
-
-    vmx_vmwrite(VMCS_GUEST_CR3, g_ghv->g_cr3_map.fakeCr3.flags);
-
-    skip_instruction();
-}
-
-
 void remove_cr3_map(vcpu* cpu)
 {
 
@@ -1744,18 +1710,6 @@ void remove_cr3_map(vcpu* cpu)
     g_ghv->g_cr3_map.pml4e_index = 0;
 
     skip_instruction();
-}
-
-void get_src_cr3(vcpu* cpu)
-{
-    auto const buffer = cpu->ctx->rcx;
-
-    //璁＄畻buffer鍦℉ost涓鐨勮櫄鎷熷湴鍧
-    auto const curr_dst = gva2hva((void*)buffer);
-    *(uint64_t*)curr_dst = g_ghv->g_cr3_map.realCr3.flags;
-
-    skip_instruction();
-
 }
 
 void add_real_cr3(vcpu* cpu) { skip_instruction(); }

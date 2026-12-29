@@ -322,27 +322,39 @@ inline void inject_hw_exception(uint32_t const vector, uint32_t const error) {
 // 启用/禁用 vm-exits when the guest tries to 读取 the specified MSR
 inline void enable_exit_for_msr_read(vmx_msr_bitmap& bitmap,
     uint32_t const msr, bool const enable_exiting) {
-  auto const bit = static_cast<uint8_t>(enable_exiting ? 1 : 0);
+  auto const mask = static_cast<uint8_t>(1u << (msr & 0b0111u));
 
-  if (msr <= MSR_ID_LOW_MAX)
-    // 设置 the bit in the low bitmap
-    bitmap.rdmsr_low[msr / 8] = (bit << (msr & 0b0111));
-  else if (msr >= MSR_ID_HIGH_MIN && msr <= MSR_ID_HIGH_MAX)
-    // 设置 the bit in the high bitmap
-    bitmap.rdmsr_high[(msr - MSR_ID_HIGH_MIN) / 8] = (bit << (msr & 0b0111));
+  if (msr <= MSR_ID_LOW_MAX) {
+    if (enable_exiting)
+      bitmap.rdmsr_low[msr / 8] |= mask;
+    else
+      bitmap.rdmsr_low[msr / 8] &= static_cast<uint8_t>(~mask);
+  } else if (msr >= MSR_ID_HIGH_MIN && msr <= MSR_ID_HIGH_MAX) {
+    auto const idx = (msr - MSR_ID_HIGH_MIN) / 8;
+    if (enable_exiting)
+      bitmap.rdmsr_high[idx] |= mask;
+    else
+      bitmap.rdmsr_high[idx] &= static_cast<uint8_t>(~mask);
+  }
 }
 
 // 启用/禁用 vm-exits when the guest tries to 写入 to the specified MSR
 inline void enable_exit_for_msr_write(vmx_msr_bitmap& bitmap,
     uint32_t const msr, bool const enable_exiting) {
-  auto const bit = static_cast<uint8_t>(enable_exiting ? 1 : 0);
+  auto const mask = static_cast<uint8_t>(1u << (msr & 0b0111u));
 
-  if (msr <= MSR_ID_LOW_MAX)
-    // 设置 the bit in the low bitmap
-    bitmap.wrmsr_low[msr / 8] = (bit << (msr & 0b0111));
-  else if (msr >= MSR_ID_HIGH_MIN && msr <= MSR_ID_HIGH_MAX)
-    // 设置 the bit in the high bitmap
-    bitmap.wrmsr_high[(msr - MSR_ID_HIGH_MIN) / 8] = (bit << (msr & 0b0111));
+  if (msr <= MSR_ID_LOW_MAX) {
+    if (enable_exiting)
+      bitmap.wrmsr_low[msr / 8] |= mask;
+    else
+      bitmap.wrmsr_low[msr / 8] &= static_cast<uint8_t>(~mask);
+  } else if (msr >= MSR_ID_HIGH_MIN && msr <= MSR_ID_HIGH_MAX) {
+    auto const idx = (msr - MSR_ID_HIGH_MIN) / 8;
+    if (enable_exiting)
+      bitmap.wrmsr_high[idx] |= mask;
+    else
+      bitmap.wrmsr_high[idx] &= static_cast<uint8_t>(~mask);
+  }
 }
 
 // 启用 MTF exiting

@@ -30,7 +30,10 @@ struct ept_probe_slot {
     uint64_t active_bitmap;   // vCPU EPT trees that installed this probe
     bool     is_kernel;
     bool     active;
+    bool     retiring;        // 两阶段移除：已还原 shadow 原字节，等待远端核完成 TLB 失效
+    uint8_t  orig_byte;       // 被 0xCC 覆盖前的原始指令字节
 };
+static_assert(sizeof(ept_probe_slot) == 88, "ept_probe_slot layout must remain 88 bytes");
 
 struct ept_probe_hit {
     uint64_t seq;
@@ -92,5 +95,6 @@ uint64_t ept_probe_clear_hits();
 
 bool try_handle_ept_probe_bp(vcpu* cpu);
 bool handle_ept_probe_mtf(vcpu* cpu);
+void ept_probe_drain_pending(vcpu* cpu);
 
 } // namespace hv

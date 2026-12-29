@@ -358,8 +358,11 @@ namespace Utils
 		}
 
 		// 添加字符串结束符
-		multiByteStr[convertedChars] = '\0';
+		if (multiByteSize > 0) {
+			multiByteStr[(convertedChars < multiByteSize) ? convertedChars : (multiByteSize - 1)] = '\0';
+		}
 
+		return STATUS_SUCCESS;
 	}
 
 	//将多字节字符转换为宽字符

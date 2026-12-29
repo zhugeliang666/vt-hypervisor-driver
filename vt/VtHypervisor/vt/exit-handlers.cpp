@@ -447,11 +447,6 @@ void emulate_vmcall(vcpu* const cpu) {
         {
             vmx_vmwrite(VMCS_GUEST_CR3, g_ghv->g_cr3_monitor.fake_cr3.flags);
 
-            auto process = (UINT64)current_guest_eprocess();
-            auto thread = (UINT64)current_guest_ethread();
-            add_cr3_monitor_thread(process, thread);
-
-
             //璁＄畻椤佃〃椤圭殑鍦板潃
             auto fake_va  = node->fake_guest_va;
             auto pml4e_index = (fake_va >> 39) & 0x1ff;
@@ -535,15 +530,10 @@ void emulate_vmcall(vcpu* const cpu) {
       hc::install_breakpoint_hook(cpu);
       return;
   case hypercall_remove_breakpoint_hook:
-      hc::remove_breakpoint_hook(cpu);
-      return;
-
   case hypercall_add_protect_process:
-      hc::add_protect_process(cpu);
-      return;
-
   case hypercall_remove_protect_process:
-      hc::remove_protect_process(cpu);
+      cpu->ctx->rax = 0;
+      skip_instruction();
       return;
 
   case hypercall_add_cr3_monitor:
@@ -563,11 +553,10 @@ void emulate_vmcall(vcpu* const cpu) {
 	  hc::cr3_monitor_jmp(cpu);
       return;
 
-  case  hypercall_add_cr3_monitor_thread:
-      hc::add_cr3_monitor_thread_s(cpu);
-      return;
-  case    hypercall_remove_cr3_monitor_thread:
-      hc::remove_cr3_monitor_thread_s(cpu);
+  case hypercall_add_cr3_monitor_thread:
+  case hypercall_remove_cr3_monitor_thread:
+      cpu->ctx->rax = 0;
+      skip_instruction();
       return;
 
     case hypercall_active_cr3_monitor_data_region:
@@ -584,13 +573,12 @@ void emulate_vmcall(vcpu* const cpu) {
       hc::add_cr3_map(cpu);
       return;
   case hypercall_add_cr3_map_by_user_mode:
-      	hc::add_cr3_map_by_user_mode(cpu);
-	  return;
+  case hypercall_get_info:
+      cpu->ctx->rax = 0;
+      skip_instruction();
+      return;
   case hypercall_remove_cr3_map:
       hc::remove_cr3_map(cpu);
-      return;
-  case hypercall_get_info:
-      hc::get_src_cr3(cpu);
       return;
   case hypercall_start_get_game_cr3:
 	  hc::start_get_game_cr3(cpu);
@@ -656,9 +644,13 @@ void emulate_vmcall(vcpu* const cpu) {
     case hypercall_set_host_rip:              hc::set_host_rip(cpu);                     return;
     case hypercall_set_keep_hv_on_unload:     hc::set_keep_hv_on_unload(cpu);            return;
     case hypercall_dbg_dispatch:              hc::dbg_dispatch(cpu);                     return;
+    case hypercall_unhide_pfn_list:           hc::unhide_pfn_list(cpu);                  return;
     case hypercall_get_payload_status:
     case hypercall_set_payload_mode:
     case hypercall_payload_ping:
+    case hypercall_verify_hide_pfn_list:
+    case hypercall_set_machenike_status:
+    case hypercall_get_machenike_status:
         // These are payload-owned after bridge handoff. If they ever reach the
         // legacy handler, fail closed and skip instead of injecting #UD/#PF.
         cpu->ctx->rax = 0;
@@ -909,22 +901,19 @@ void emulate_lmsw(vcpu* const cpu, uint16_t const value) {
   cr0 new_cr0;
   new_cr0.flags = value;
 
-  // 同步更新 Guest 视角的 CR0 读取影子寄存器
+  // 同步更新 Guest 视角的 CR0 读取影子寄存器（按 Intel SDM，LMSW 严禁清除保护模式 PE 位）
   cr0 shadow_cr0;
   shadow_cr0.flags = vmx_vmread(VMCS_CTRL_CR0_READ_SHADOW);
-  shadow_cr0.protection_enable   = new_cr0.protection_enable;
+  shadow_cr0.protection_enable   = shadow_cr0.protection_enable | new_cr0.protection_enable;
   shadow_cr0.monitor_coprocessor = new_cr0.monitor_coprocessor;
   shadow_cr0.emulate_fpu         = new_cr0.emulate_fpu;
   shadow_cr0.task_switched       = new_cr0.task_switched;
   vmx_vmwrite(VMCS_CTRL_CR0_READ_SHADOW, shadow_cr0.flags);
 
-  // 同步更新底层真实的 Guest CR0 寄存器
-  // we don't have to worry about VMX reserved bits since CR0.PE (the only
-  // reserved bit) can't be cleared to 0 by the LMSW instruction while in
-  // protected 模式.
+  // 同步更新底层真实的 Guest CR0 寄存器（保持 CR0.PE = 1，防止 VM-entry 失败）
   cr0 real_cr0;
   real_cr0.flags = vmx_vmread(VMCS_GUEST_CR0);
-  real_cr0.protection_enable   = new_cr0.protection_enable;
+  real_cr0.protection_enable   = real_cr0.protection_enable | new_cr0.protection_enable | 1;
   real_cr0.monitor_coprocessor = new_cr0.monitor_coprocessor;
   real_cr0.emulate_fpu         = new_cr0.emulate_fpu;
   real_cr0.task_switched       = new_cr0.task_switched;
@@ -970,30 +959,32 @@ void handle_mov_cr(vcpu* const cpu) {
 }
 
 void handle_nmi_window(vcpu* const cpu) {
-  //--cpu->queued_nmis;
+  long prev = InterlockedCompareExchange(
+      reinterpret_cast<volatile long*>(&cpu->queued_nmis), 0, 0);
+  while (prev > 0) {
+    long const before = InterlockedCompareExchange(
+        reinterpret_cast<volatile long*>(&cpu->queued_nmis), prev - 1, prev);
+    if (before == prev)
+      break;
+    prev = before;
+  }
 
   // 向 Guest 注入不可屏蔽中断(NMI)
   inject_nmi();
 
+  if (InterlockedCompareExchange(
+          reinterpret_cast<volatile long*>(&cpu->queued_nmis), 0, 0) == 0) {
+    auto ctrl = read_ctrl_proc_based();
+    ctrl.nmi_window_exiting = 0;
+    write_ctrl_proc_based(ctrl);
 
-  auto ctrl = read_ctrl_proc_based();
-  ctrl.nmi_window_exiting = 0;
-  write_ctrl_proc_based(ctrl);
-
-  //if (cpu->queued_nmis == 0) {
-  // // 禁用 NMI-window exiting since we have no more NMIs to 注入
-  //  auto ctrl = read_ctrl_proc_based();
-  //  ctrl.nmi_window_exiting = 0;
-  //  write_ctrl_proc_based(ctrl);
-  //}
-  //
-  //// there is the possibility that a host NMI occurred right before we
-  // // disabled NMI-window exiting. make sure to re-启用 it if this is the case.
-  //if (cpu->queued_nmis > 0) {
-  //  auto ctrl = read_ctrl_proc_based();
-  //  ctrl.nmi_window_exiting = 1;
-  //  write_ctrl_proc_based(ctrl);
-  //}
+    // 二次核查防止关闭 NMI-window 瞬间到达的新 Host NMI 漏注入
+    if (InterlockedCompareExchange(
+            reinterpret_cast<volatile long*>(&cpu->queued_nmis), 0, 0) > 0) {
+      ctrl.nmi_window_exiting = 1;
+      write_ctrl_proc_based(ctrl);
+    }
+  }
 }
 
 void handle_exception_or_nmi(vcpu* const cpu) {
@@ -1122,6 +1113,16 @@ void handle_ept_violation(vcpu* const cpu) {
 
   auto const guest_rip = vmx_vmread(VMCS_GUEST_RIP);
 
+  // 高物理地址（>=512 GiB Above 4G BAR 等）未映射违例：按需建立动态 EPT 映射并重试
+  if (!qualification.ept_readable && !qualification.ept_writeable && !qualification.ept_executable) {
+    if (ensure_ept_mapped(cpu->ept, physical_address)) {
+      invept_descriptor desc = {};
+      desc.ept_pointer = vmx_vmread(VMCS_CTRL_EPT_POINTER);
+      vmx_invept(invept_single_context, desc);
+      return;
+    }
+  }
+
   auto const pte = get_ept_pte(cpu->ept, physical_address);
 
 
@@ -1206,12 +1207,6 @@ void handle_ept_violation(vcpu* const cpu) {
       t.lock.release();
   }
 
-
-  auto process = current_guest_eprocess();
-
-  auto node = find_protect_process((uint64_t)process);
-
-
   if (hook->is_fake_page == 2) {
       // 影子执行/零页读取：EPT 独立 R/W/X 权限允许在同一虚拟页上
       // 将取指切到 exec_pfn，将数据访问切到每个 vCPU 的 dummy page。
@@ -1229,21 +1224,6 @@ void handle_ept_violation(vcpu* const cpu) {
       }
   }
   else if (!hook->is_fake_page) {
-
-
-      if (node)
-      {
-          pte->read_access = 1;
-          pte->write_access = 1;
-          pte->execute_access = 1;
-          pte->page_frame_number = hook->exec_pfn;
-          cpu->ept.mmr_mtf_pte = pte;
-          cpu->ept.mmr_mtf_mode = mmr_memory_mode_r | mmr_memory_mode_w;
-          cpu->ept.mmr_mtf_page_frame = pte->page_frame_number;
-          enable_monitor_trap_flag();
-
-      }
-      else
           if (qualification.execute_access) {
               pte->read_access = 0;
               pte->write_access = 0;
@@ -1279,20 +1259,7 @@ void handle_ept_violation(vcpu* const cpu) {
           }
   }
   else {
-
-      if (node)
-      {
-          pte->read_access = 1;
-          pte->write_access = 1;
-          pte->execute_access = 1;
-          pte->page_frame_number = hook->orig_pfn;
-          cpu->ept.mmr_mtf_pte = pte;
-          cpu->ept.mmr_mtf_mode = mmr_memory_mode_r | mmr_memory_mode_w;
-          cpu->ept.mmr_mtf_page_frame = pte->page_frame_number;
-          enable_monitor_trap_flag();
-
-      }
-	  else if (qualification.execute_access) {
+      if (qualification.execute_access) {
           pte->read_access = 0;
           pte->write_access = 0;
           pte->execute_access = 1;
@@ -1488,9 +1455,9 @@ void handle_monitor_trap_flag(vcpu* const cpu) {
         cpu->ept.mmr_mtf_pte = nullptr;
         cpu->ept.mmr_mtf_page_frame = 0;
 
-
-        //vmx_invept(invept_all_context, {});
-
+        invept_descriptor desc = {};
+        desc.ept_pointer = vmx_vmread(VMCS_CTRL_EPT_POINTER);
+        vmx_invept(invept_single_context, desc);
     }
 
     disable_monitor_trap_flag();

@@ -64,7 +64,6 @@ struct host_page_tables {
 bool prepare_host_page_tables();
 bool map_host_virtual_range(uint64_t va, size_t size);
 
-void update_cr3_monitor_info();
 
 
 void update_cr3_map_info();

@@ -1480,7 +1480,8 @@ BOOLEAN LoadMachenike(PUCHAR fileBuffer, PDRIVER_OBJECT hostDriverObj, PUNICODE_
                       entry, mappedImage, localImageSize);
         }
 
-        if (isManualMap)
+        // 无论 isManualMap 为真或假，均无条件恢复宿主 DriverObject->DeviceObject，避免控制设备链头丢失
+        if (hostDriverObj->DeviceObject != savedDevObj)
         {
             hostDriverObj->DeviceObject = savedDevObj;
         }

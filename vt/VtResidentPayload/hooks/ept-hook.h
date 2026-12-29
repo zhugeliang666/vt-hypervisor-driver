@@ -104,7 +104,8 @@ void eh_install_all(vcpu* cpu, ept_hook_entry* entry);
 // Cost: other vCPUs see the hook ~1 vmexit later (timer / interrupt / any
 // other vmexit; sub-millisecond on healthy systems). Acceptable for hooks
 // installed lazily from a host handler.
-void eh_install_all_deferred(vcpu* cpu, ept_hook_entry* entry);
+bool eh_install_all_deferred(vcpu* cpu, ept_hook_entry* entry);
+void cancel_pending_ept_install(ept_hook_entry* entry);
 
 // Drain pending_ept_install_entries on the 当前 vCPU. Called by
 // dispatch_vm_exit when this vCPU's bit is 设置 in pending_ept_install_bitmap.

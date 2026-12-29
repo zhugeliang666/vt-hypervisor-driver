@@ -1068,7 +1068,9 @@ extern "C" void PayloadBridgePostDispatchTraceScrub(void* guest_context)
     }
 }
 
-static payload_u64 PayloadBridgeHandleLegacyMmrMtf(payload_guest_context* ctx, payload_u64 reason)
+static payload_u64 PayloadBridgeHandleLegacyMmrMtf(payload_guest_context* ctx,
+                                                   payload_u64 reason,
+                                                   bool allow_disable_mtf = true)
 {
     UNREFERENCED_PARAMETER(ctx);
     UNREFERENCED_PARAMETER(reason);
@@ -1113,14 +1115,19 @@ static payload_u64 PayloadBridgeHandleLegacyMmrMtf(payload_guest_context* ctx, p
     payload_u64 pfn = page_frame ? page_frame : ((before & PAYLOAD_EPT_PFN_MASK) >> 12);
     payload_u64 after = PayloadEptEntryWithPfnPerms(before, pfn, read, write, execute);
     PayloadWriteHostU64(pte, after);
+    PayloadEptInveptSingleContext();
 
     PayloadWriteHostU64(pte_field, 0);
     PayloadWriteHostU64(frame_field, 0);
     PayloadWriteHostU8(mode_field, 0);
 
-    payload_u64 controls = 0;
-    bool mtf_ok = PayloadVmread(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, &controls) &&
-        PayloadVmwrite(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, controls & ~PAYLOAD_VMX_PROCBASED_MTF);
+    bool mtf_ok = true;
+    if (allow_disable_mtf)
+    {
+        payload_u64 controls = 0;
+        mtf_ok = PayloadVmread(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, &controls) &&
+            PayloadVmwrite(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, controls & ~PAYLOAD_VMX_PROCBASED_MTF);
+    }
 
     g_payload_ept_tramp_last_vcpu = idx;
     g_payload_ept_tramp_last_pte_pa = pte;
@@ -1135,6 +1142,50 @@ static payload_u64 PayloadBridgeHandleLegacyMmrMtf(payload_guest_context* ctx, p
     g_payload_vmexit_bridge_self_last_code = PAYLOAD_VMX_EXIT_REASON_MONITOR_TRAP_FLAG;
     g_payload_vmexit_bridge_self_last_result = mtf_ok ? 0x731ull : 0x73Full;
     return mtf_ok ? 1 : 0;
+}
+
+// 非短路统一排空本核全部 3 套 MTF 子系统；仅当所有挂起标志归零后统一关闭硬件 MTF 位
+static payload_u64 PayloadBridgeHandleAllMtf(payload_guest_context* ctx, payload_u64 reason)
+{
+    payload_u64 handled = 0;
+#if PAYLOAD_EPT_MTF_HANDLER_ENABLED
+    handled |= PayloadDbgWatchHandleMtf(ctx, reason, false);
+    handled |= PayloadBridgeHandleEptMtf(ctx, reason, false);
+#endif
+    handled |= PayloadBridgeHandleLegacyMmrMtf(ctx, reason, false);
+
+    if (!handled)
+        return 0;
+
+    payload_u64 vcpu_index = PayloadCurrentVcpuIndex();
+    bool still_pending = false;
+#if PAYLOAD_EPT_MTF_HANDLER_ENABLED
+    if (vcpu_index < PAYLOAD_EPT_MAX_TRACKED_VCPUS &&
+        (g_payload_dbg_watch_mtf_active[vcpu_index] || g_payload_ept_mtf_active[vcpu_index]))
+    {
+        still_pending = true;
+    }
+#endif
+    if (!still_pending)
+    {
+        payload_u64 vcpu = 0;
+        payload_u64 idx = 0;
+        if (PayloadBridgeGetCurrentVcpu(&vcpu, &idx) && g_cached_hv_diag.vcpu_off_ept_mmr_mtf_pte)
+        {
+            payload_u64 pte_field = vcpu + g_cached_hv_diag.vcpu_off_ept_mmr_mtf_pte;
+            if (PayloadIsKernelPointer(pte_field) && PayloadReadHostU64(pte_field) != 0)
+                still_pending = true;
+        }
+    }
+
+    if (!still_pending)
+    {
+        payload_u64 controls = 0;
+        if (PayloadVmread(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, &controls))
+            PayloadVmwrite(PAYLOAD_VMCS_CTRL_PROC_BASED_EXEC, controls & ~PAYLOAD_VMX_PROCBASED_MTF);
+    }
+
+    return 1;
 }
 
 static payload_u64 PayloadBridgeHandleNmiException(payload_guest_context* ctx, payload_u64 reason)
@@ -1249,12 +1300,7 @@ extern "C" payload_u64 PayloadBridgeNoTarget(void* guest_context)
 
     if (basic_reason == PAYLOAD_VMX_EXIT_REASON_MONITOR_TRAP_FLAG)
     {
-        if (
-#if PAYLOAD_EPT_MTF_HANDLER_ENABLED
-            PayloadDbgWatchHandleMtf(ctx, reason) ||
-            PayloadBridgeHandleEptMtf(ctx, reason) ||
-#endif
-            PayloadBridgeHandleLegacyMmrMtf(ctx, reason))
+        if (PayloadBridgeHandleAllMtf(ctx, reason))
         {
             return 1;
         }
@@ -1437,13 +1483,7 @@ extern "C" payload_u64 PayloadBridgeTryHandle(void* guest_context)
     if (basic_reason != PAYLOAD_VMX_EXIT_REASON_EXECUTE_VMCALL)
     {
         if (basic_reason == PAYLOAD_VMX_EXIT_REASON_MONITOR_TRAP_FLAG &&
-#if PAYLOAD_EPT_MTF_HANDLER_ENABLED
-            (PayloadDbgWatchHandleMtf(ctx, reason) ||
-             PayloadBridgeHandleEptMtf(ctx, reason) ||
-             PayloadBridgeHandleLegacyMmrMtf(ctx, reason)))
-#else
-            PayloadBridgeHandleLegacyMmrMtf(ctx, reason))
-#endif
+            PayloadBridgeHandleAllMtf(ctx, reason))
         {
             return 1;
         }

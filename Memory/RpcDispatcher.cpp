@@ -652,10 +652,8 @@ static NTSTATUS MkRpc_HandleHeartbeat(_In_ PLEECHRPC_MSG_HDR pReq, _In_ ULONG cb
     }
 
     BOOLEAN fAllowNewHandshake = (pReq->tpMsg == LEECHRPC_MSGTYPE_PING_REQ && clientResponse == 0);
-    if (!DrvSecurity::VerifyAndRefreshChallenge(clientChallenge, clientResponse, &driverChallenge, &driverResponse, fAllowNewHandshake))
+    if (!DrvSecurity::VerifyAndRefreshChallenge(clientChallenge, clientResponse, &driverChallenge, &driverResponse, fAllowNewHandshake, pReq->dwRpcClientID))
     {
-        ExceptionReporter_ReportFormat("MkRpc_HandleHeartbeat", STATUS_ACCESS_DENIED,
-            "Heartbeat challenge failed (ClientId=%u, cbIn=%u)", pReq->dwRpcClientID, cbIn);
         return STATUS_ACCESS_DENIED;
     }
 

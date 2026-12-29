@@ -300,6 +300,7 @@ static payload_u64 PayloadBridgeHandleUnhidePhysicalPage(payload_guest_context* 
     g_bridge_self_hide_pfn_last_hidden = done;
 
     PayloadDbgWatchInveptAll();
+    PayloadBridgeBroadcastOthersInvept();
     return PayloadBridgeCompleteHypercall(ctx, code, done);
 }
 
@@ -339,6 +340,7 @@ static payload_u64 PayloadBridgeHandleHidePhysicalPage(payload_guest_context* ct
     g_bridge_self_hide_pfn_last_hidden = done;
 
     PayloadDbgWatchInveptAll();
+    PayloadBridgeBroadcastOthersInvept();
     return PayloadBridgeCompleteHypercall(ctx, code, done);
 }
 
@@ -442,6 +444,7 @@ static payload_u64 PayloadBridgeHandleHidePfnList(payload_guest_context* ctx, pa
     PayloadBridgeAddGhvCounter(g_cached_hv_diag.ghv_off_diag_hide_pte_total, count);
     PayloadBridgeAddGhvCounter(g_cached_hv_diag.ghv_off_diag_hide_pte_null, pte_null);
     PayloadDbgWatchInveptAll();
+    PayloadBridgeBroadcastOthersInvept();
 
     return PayloadBridgeCompleteHypercall(ctx, code, hidden);
 }
@@ -537,5 +540,6 @@ static payload_u64 PayloadBridgeHandleUnhidePfnList(payload_guest_context* ctx, 
     g_bridge_self_hide_pfn_last_hidden = done;
 
     PayloadDbgWatchInveptAll();
+    PayloadBridgeBroadcastOthersInvept();
     return PayloadBridgeCompleteHypercall(ctx, code, done);
 }

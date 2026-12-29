@@ -223,4 +223,7 @@
 #define str_ZwQueryValueKey (0x7EF08779)
 #define str_ZwSetValueKey (0x8CAAC413)
 #define str_KeSetPriorityThread (0xD8822E76)
+#define str_KeExpandKernelStackAndCalloutEx (0x39469B23)
+#define str_KeIpiGenericCall (0x18BB664D)
+#define str_KeFlushQueuedDpcs (0x2D105E19)
 #define str_ExEventObjectType (0x80B86FC0)

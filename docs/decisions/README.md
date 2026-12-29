@@ -16,7 +16,7 @@
 | **3. 鉴权、加密、租约与加载生命周期** | `CreateFile` 内存锚点、KDF 会话密钥、盲签租约、`BootConfig` 扩展、宿主自粉碎 | `ADR-0016`~`0019`, `ADR-0025`, `ADR-0027`, `ADR-0029`, `ADR-0031`, `ADR-0044`, `ADR-0045`, `ADR-0048`, `ADR-0186`, `ADR-0194`, `ADR-0196` |
 | **4. OLLVM 混淆、VMP 3.6 加壳与栈安全** | `ReleaseLLVM`、`lld-link`、禁用 `optnone` / `--bcf` 防 `0x7F`、VMP 分级与 `.ksec` 节 | `ADR-0035`, `ADR-0037`~`0039`, `ADR-0059`, `ADR-0193`, `ADR-0195` |
 | **5. 反作弊对抗与只读安全监控** | 四重完整性门禁、DR0-DR7 指纹、WFP 自愈、NET/USB/API/ETW 只读巡检、USB VID/PID 伪造 | `ADR-0032`, `ADR-0033`, `ADR-0036`, `ADR-0043`, `ADR-0046`, `ADR-0054`, `ADR-0057`, `ADR-0058`, `ADR-0060`, `ADR-0156`, `ADR-0182`, `ADR-0198` |
-| **6. VT-x / AMD-SVM 虚拟化与 R3 Shellcode** | 三合一内嵌打包、NPT/EPT 双视图、SVM 常驻迁移、R3 `SpoofCall` 堆栈伪造与 `DebugShellcode` | `ADR-0002`, `ADR-0015`, `ADR-0041`, `ADR-0042`, `ADR-0047`, `ADR-0049`, `ADR-0050`, `ADR-0051`(VT), `ADR-0055`, `ADR-0056`, `ADR-0061`, `ADR-0062`, `ADR-0146`~`0181` |
+| **6. VT-x / AMD-SVM 虚拟化与 R3 Shellcode** | 三合一内嵌打包、NPT/EPT 双视图、SVM 常驻迁移、R3 `SpoofCall` 堆栈伪造与 `DebugShellcode` | `ADR-0002`, `ADR-0015`, `ADR-0041`, `ADR-0042`, `ADR-0047`, `ADR-0049`, `ADR-0050`, `ADR-0051`(VT), `ADR-0055`, `ADR-0056`, `ADR-0061`, `ADR-0062`, `ADR-0146`~`0181`, `ADR-0200`, `ADR-0201`, `ADR-0202`, `ADR-0203` |
 | **7. 异常遥测、崩溃根治与外设输入** | 端到端加密上报、指纹去重、WSK 卸载排空防 `0xD1`、`MouClass` 鼠标注入 | `ADR-0040`, `ADR-0053`, `ADR-0157`, `ADR-0188` |
 
 ---
@@ -529,5 +529,83 @@ esult_of 缺失导致的级联语法错误，同时保持 C++14 测试和既有�
 | [ADR-0197](0197-eth-usb-transport-hardening-and-plain-payload-exemption.md) | ETH/USB 跨端稳定性加固、并发性能优化与明文载荷显式豁免规范 | ETH/USB 传输层 / RPC 并发 / 架构豁免 | 已采纳 | ETH/USB 显式豁免 `ADR-0031` 载荷流加密；`leechusb_client.c` 延后 `RAW_IO`/异步预读保持同步读；双端补全绑定/线程/TX/关闭排空屏障与代际槽位状态机（根除 UAF/ABA）；`eth_server.cpp` 消除裸 `ExFreePool`、`usb_hub.c` 消除内核 SEH 并收紧跨页校验；统一 1B `UCHAR` Pipe Policy、1024B 对齐续读、4 发送槽与 `ADR-0191` 压缩对齐 |
 | [**ADR-0198**](0198-usb-instancepath-vidpid-identity-forgery.md) | USB 设备身份伪造：InstancePath VID/PID 等长原地覆写与设备栈描述符虚拟化 | 反作弊对抗 / USB 设备身份 / ACE 阻断子系统 | 已采纳 | ACE 实测 `InstancePath` 恒为 `_DEVICE_NODE + 0x28`（`0x140027645: lea 0x28(%rdi)`），解析锚点为 `VID_`/`&PID`/`PID_`/`&MI`/`\`；VID/PID 均为 4 位 hex，等长原地覆写零分配零释放；URB 完成例程内等长改写 `idVendor/idProduct` 补齐交叉校验 | 严禁改锚点本身与 `UNICODE_STRING` 三字段；严禁抢 `MajorFunction[0x1B]`（ACE 完整性校验）；严禁注册 PnP 类过滤器（服务常驻暴露）；`0x138` 扩展偏移必须带自学习回退与四重校验 |
 | [**ADR-0199**](0199-per-cpu-pte-engine-and-rw-hardening.md) | Per-CPU 零锁 PTE 窗口、物理 RAM 白名单校验与驱动读写链路加固 | 内存读写引擎 / CR3 缓存 / RPC 分发 / VT Hypercall | 已采纳，编译与 IAT 核查通过 | 4096 槽 Per-CPU 独立零锁窗口 + 64B 对齐 + 16 页批升降 `DISPATCH_LEVEL` + 高位散列；CPUID `MAXPHYADDR` + $O(\log N)$ RAM 二分白名单移出热路径 SEH；修 Scatter $O(N^2)$/`WriteScatter` 脏 `f`/`cActiveRequests` UAF/池泄漏/Bytecode 溢出/VT 参数反转与 vCPU 死循环 |
+| [**ADR-0200**](0200-vt-abi-ssot-warning-gates-and-core-p0-fixes.md) | VT 框架共享 ABI 单一真相源、编译警告门禁与核心 P0 止血规范（Batch 0 + Batch 1） | VT-x / AMD-SVM / ABI 治理 / 构建门禁 | 已采纳（构建与门禁通过，双平台实机待复测） | 清理 6 组 0 调用死代码并断链 `business_backup/pmo/`；新建 `vt/common/vt_abi.h` 统一 `MAPCTL_HV_DIAG_LAYOUT_VERSION (27)` 与三组正交 `diag.flags` 位；三份 VT `.vcxproj` 废除 `/W0` 启用 `/W3 /we4706 /we4715 /we4700 /we4701`；动态补入 `KeExpandKernelStackAndCalloutEx` 实现 24 KiB 扩栈 `ProbeHypervisorActive` 并移除 `CR4.VMXE` 误拦；修复物理读反序、AMD 崩溃 `sys_cr3 -> STGI -> HSAVE -> EFER` 安全序、`PAGE_SIZE=0x1000` + 首 2 MiB 静态预拆、Bootstrap `HANDOFF_DROPCTL` 8.8 KiB 离栈与状态 IOCTL 互斥及原子删设备 | 严禁恢复 `/W0` 或复用 `diag.flags` bit 1；严禁低栈裸发 `VMCALL`/`VMMCALL` 或在含 `__try` 函数内使用 RAII 析构锁（`C2712`）；`VtEngine` 读 IRQL 须用 `__readcr8()` 守 Zero IAT |
+| [**ADR-0201**](0201-vt-ring-minus1-stability-and-multicore-concurrency.md) | VT 框架 Ring -1 稳定性与多核并发规范（Batch 2：`A-P0-07` ~ `A-P0-13`、`A-P0-15`） | VT-x / AMD-SVM / Ring -1 并发 / EPT & NPT 单所有者 | 已采纳（构建与 60 项门禁/Zero IAT 通过，双平台实机待复测） | 5 处 Hypercall 切换跨页安全原语并加 4096 步上限；补齐 Intel EPT 与 AMD `npt_exec_view` `>=512 GiB` 映射；修 MTF 直映校验、补 `INVEPT` 并改三套 MTF 为非短路协调器；64 页预分配宿主页表池消除 Ring -1 OS 分配与日志；修 `vmcall.asm`/`vm-exit.asm` 自停机与 `vmresume` 失败拦截、Host NMI 走 NMI-window、双端 `LMSW` 保 `CR0.PE=1`、跨平台扩展栈反查；补齐 `spin_lock::release` 屏障与页表无锁原子领用、严守每核 EPT/NPT 单所有者与 `vtcall-hook` 全核归零清槽；动态补入 `KeIpiGenericCall` 实现双端全核对称 `Eh*` 及进程退出前强制拆双视图；修复 Normal 模式清空宿主设备链、Intel 回滚漏判与 `vcpu_count <= 64` 边界防护 | 严禁跨 Ring 0/Ring -1 共享自旋锁；严禁跨核改写他核运行中 `ept`/`npt`/`probe_mtf`；`vcpu_ept_data` 禁在 `mmr[120]` 与 `mmr_mtf_pte` 间插字段（`struct vcpu` 仅尾增）；`vmresume` 后禁滑入 `stop_virtualization`；Host NMI 禁直写 VMCS 注入字段 |
+| [**ADR-0202**](0202-vt-p1-parity-event-ring-worker-drain-and-trampoline-hardening.md) | VT 框架 P1 跨平台对齐、事件环无锁快照、维护工作项排空与跳板加固规范（Batch 3：`A-P1-01` ~ `A-P1-08`） | VT-x / AMD-SVM 对齐 / 事件环 / Zero IAT / 跳板安全 | 已采纳（构建与 60 项门禁/Zero IAT 通过，双平台实机待复测） | 修复 Intel MSR 位图整字节覆写；AMD 禁写 `tlb_control=0`、队列先清位再扫、3 态发布、每核 `memcheck` 缓冲与跨核 TLB 广播；事件环 32 条无锁快照拷贝、紧凑弹出、禁回退 `next_seq`；`GenericMaintenanceWorker` 生产启用 + 动态 `KeFlushQueuedDpcs` 无超时排空 + 回调自注销/在飞排空屏障；补齐 94~97 Hypercall、AMD 消费 `host_rsp_next`/开放 `{0x2005,0x5004,0x5005}`/推 HOOK 事件、双端 `eh_*` 归一化 `system_cr3`；Intel 停机/转储改 MSR 写 FS/GS 基址与 `DEBUGCTL`/PT/LBR 能力位门控；跳板读原页失败中止 + `hde64s` 拒 RIP 相对/相对分支 + 合并双静态锁；Bootstrap Payload 失败回滚及 `ReadVa` 规范地址/如实字节数校验 | 严禁在 `activate/deactivate_npt_exec_root` 写 `tlb_control=0`；严禁持事件锁访问 Guest 页表或回退 `next_seq`；Zero IAT 严禁调静态导入 `KeInitializeEvent` 的 `ExInitializeFastMutex` 宏；严禁为 RIP 相对或相对分支前导指令生成无重定位跳板 |
+| [**ADR-0203**](0203-vt-p2-leak-bounds-and-header-pack-cleanup.md) | VT 框架 P2 回滚泄漏、边界回绕、并发发布序与头文件对齐收口规范（Batch 4：`A-P2-01` ~ `A-P2-04`） | VT-x / AMD-SVM 回滚清理 / 边界与并发发布序 / 头文件 ABI | 已采纳（全 5 二进制构建、60 项门禁/SHA-256 与 Zero IAT 通过，双平台实机待复测） | AMD `rollback_started_vcpus` 两阶段释放全量 `0..vcpu_count-1` 预分配 `svm_vcpu_state`（根除 ~18.3 MiB/核泄漏）；`RpcDispatcher::Init` 失败补调 `VtEngine::Cleanup`、`VtEmbeddedAllocate` 判空 `ZwFreeVirtualMemory`；`apply_pages.inl` 顶端页计数循环防回绕、`EhRemoveAllByProcess` 32 PFN 分批全量清空、`FindBlank*` 上限 `0x100000`、`VhTramp`/待隐藏队列先填字段 + `_ReadWriteBarrier()` 后发布 `count` 与 `_InterlockedExchange` 解锁、`hook_dispatch.inl` 消除死分支；`loader_common.h` 补齐 `#pragma pack(pop)` | 多核预分配资源回滚须按 `vcpu_count` 释放；Ring -1 扩表严禁先增 `count` 后写字段；头文件 `#pragma pack(push, 1)` 必须就近 `pop` 严禁跨越 `<winioctl.h>` 泄漏 |
 
 - ADR-0198：USB 设备身份伪造通道确立。ACE-CORE302706.sys 反汇编实证 `InstancePath` 恒为 `_DEVICE_NODE + 0x28`（所有支持 build 收敛到 `lea 0x28(%rdi)`），VID/PID 解析锚点常量为 `VID_`(0x140055B60)/`&PID`(0x140055B70)/`PID_`(0x140055B80)/`&MI`(0x140055B90)/`\`(0x140055200)，大小写敏感；设备对象到 devnode 路径为 `*(DevObj+0x138) → +0x28`。据此采用"InstancePath 缓存等长原地覆写（主）+ 运行期 PDO 过滤设备 URB 描述符等长改写（辅）"双通道，禁止 PnP 类过滤器与 `MajorFunction[0x1B]` 争抢。
+
+---
+
+## 补齐索引（历史未挂链 ADR 全量清单）
+
+> 以下 **52 篇**磁盘 ADR 文件在先前索引中遗漏链接（含 33 篇无前缀 `NNNN-*.md` 与 19 篇 `ADR-NNNN-*.md`），现按文件名提取原文首个 `# ` 标题补齐挂链，确保磁盘全部 **203 篇** ADR 100% 覆盖且 **0 断链**。
+
+### 历史编号格式混用与同号冲突备注
+
+- **命名格式混用**：磁盘同时存在 `NNNN-<slug>.md`（180 篇）与 `ADR-NNNN-<slug>.md`（23 篇：`ADR-0164`~`ADR-0188`）。按历史不可篡改规范，均保留原文件名。
+- **同号冲突清单**：
+  - `0051`：`0051-driver-plaintext-and-pe-metadata-stripping.md` 与 `0051-vt-hypervisor-framework-integration.md`
+  - `0065`：`0065-bootstrap-ucxxrt-wdf-unload-wrapper-preservation-bsod-0xd4.md` 与 `0065-persistent-module-list-anchor-and-worker-av.md`
+  - `ADR-0171`：`ADR-0171-auto-prepare-spoofcall.md` 与 `ADR-0171-ucx-roothub-pdo-direct-urb-and-handleless-winusb.md`
+  - `0172` / `ADR-0172`：`0172-dxgk-hash-resolution-and-session-crypt-key-sync.md` 与 `ADR-0172-shellcode-static-arena-and-reentry-gate.md`
+  - `0181` / `ADR-0181`：`0181-amd-npt-multi-page-exec-view-and-x2-sync.md` 与 `ADR-0181-x2-deep-unwind-failsafe.md`
+  - `0182` / `ADR-0182`：`0182-usb-cross-driver-dedup-and-report-category-enrichment.md` 与 `ADR-0182-x2-shared-log-page.md`
+  - `0185` / `ADR-0185`：`0185-transport-layer-eth-usb-wsk-performance-overhaul.md` 与 `ADR-0185-eth-usb-reassembly-desync-recovery.md`
+  - `0186` / `ADR-0186`：`0186-ollvm-string-obfus-phi-empty-category-fix.md` 与 `ADR-0186-driver-auth-failure-reporting.md`
+
+| 文件名 / 链接 | 文档标题 |
+| :--- | :--- |
+| [0008-headless-physical-canary-and-kuser-shared-data-removal.md](0008-headless-physical-canary-and-kuser-shared-data-removal.md) | ADR-0008: 纯游离物理页(MDL)防重复加载暗桩与废除KUSER_SHARED_DATA写入架构决策 |
+| [0096-migrate-check-abi-terminal-gate.md](0096-migrate-check-abi-terminal-gate.md) | ADR-0096: MigrateCheck ABI 不匹配终止重试 |
+| [0097-amd-resident-diag-version-source-of-truth.md](0097-amd-resident-diag-version-source-of-truth.md) | ADR-0097: AMD Resident 诊断版本使用 ABI 宏 |
+| [0099-usb-mode-skip-wfp-callout-replacement.md](0099-usb-mode-skip-wfp-callout-replacement.md) | ADR-0099: USB 传输模式下免除 WFP Callout 替换与误报规避规范 |
+| [0100-host-loader-cleanup-ping-gated-5s-delay.md](0100-host-loader-cleanup-ping-gated-5s-delay.md) | ADR-0100: 宿主加载器(HostLoader)仅在 Ping 成功后延迟 5 秒粉碎规范 |
+| [0110-amd-resident-migration-release-gate.md](0110-amd-resident-migration-release-gate.md) | ADR-0110: AMD ResidentPayload 迁移与旧 Hypervisor 映像释放门禁 |
+| [0117-shellcode-dual-view-interface.md](0117-shellcode-dual-view-interface.md) | ADR-0117: R3 Hook 与 shellcode 的 EPT 双视图接口 |
+| [0120-project-specific-xuservar-init.md](0120-project-specific-xuservar-init.md) | ADR-0120: 项目专用 XUserVarInit 初始化镜像 |
+| [0121-debug-shellcode-project-config-replica.md](0121-debug-shellcode-project-config-replica.md) | ADR-0121: DebugShellcode 项目配置对齐 DeltaForceDecrypt |
+| [0122-shellcode-executable-target-name.md](0122-shellcode-executable-target-name.md) | ADR-0122: Shellcode EXE 产物命名 |
+| [0123-shellcode-notepad-messagebox-init.md](0123-shellcode-notepad-messagebox-init.md) | ADR-0123: DebugShellcode Notepad 消息框初始化与动态解析 |
+| [0124-generic-runtime-shellcode-types.md](0124-generic-runtime-shellcode-types.md) | ADR-0124: DebugShellcode 运行时结构通用命名与 XOR 依赖清理 |
+| [0125-shellcode-unified-dispatch.md](0125-shellcode-unified-dispatch.md) | ADR-0125: Shellcode 统一 dispatch 入口 |
+| [0126-embedded-shellcode-notepad-hook.md](0126-embedded-shellcode-notepad-hook.md) | ADR-0126: Notepad 调试用 Shellcode.exe 内嵌与直接 Hook |
+| [0127-shellcode-internal-message-init.md](0127-shellcode-internal-message-init.md) | ADR-0127: Shellcode 内部完成调试消息初始化 |
+| [0128-notepad-hook-continuation-and-runtime-hardening.md](0128-notepad-hook-continuation-and-runtime-hardening.md) | ADR-0128: Notepad 影子入口透明继续执行与运行时初始化加固 |
+| [0129-notepad-wndproc-hook-target.md](0129-notepad-wndproc-hook-target.md) | ADR-0129: Notepad 调试 Hook 目标切换为窗口过程 |
+| [0130-release-vtresident-utf8-build-fix.md](0130-release-vtresident-utf8-build-fix.md) | ADR-0130: Release VtResidentPayload UTF-8 编译选项修复 |
+| [0131-notepad-shellcode-hook-diagnostics.md](0131-notepad-shellcode-hook-diagnostics.md) | ADR-0131: Notepad Shellcode Hook 关键阶段诊断日志 |
+| [0132-notepad-hook-dual-view-switch.md](0132-notepad-hook-dual-view-switch.md) | ADR-0132: Notepad Hook 点双视图独立开关 |
+| [0134-notepad-hook-copy-on-write-isolation.md](0134-notepad-hook-copy-on-write-isolation.md) | ADR-0134: Notepad Hook 进程私有 COW 写入隔离 |
+| [0135-notepad-hook-stolen-byte-trampoline.md](0135-notepad-hook-stolen-byte-trampoline.md) | ADR-0135: Notepad Hook 被覆盖指令回放跳板 |
+| [0136-machenike-automatic-shellcode-embedding.md](0136-machenike-automatic-shellcode-embedding.md) | ADR-0136: Machenike 编译前自动更新内嵌 DebugShellcode 镜像 |
+| [0137-shellcode-text-only-copy-base.md](0137-shellcode-text-only-copy-base.md) | ADR-0137: Shellcode 仅复制 `.text` 并以 TextBase 作为首地址 |
+| [0144-notepad-private-process-view-writeback.md](0144-notepad-private-process-view-writeback.md) | ADR-0144: Notepad 私有进程视图写入与回读校验 |
+| [0145-plan1-local-gadget-fallback-and-hook-readback.md](0145-plan1-local-gadget-fallback-and-hook-readback.md) | ADR-0145: 方案1本地 Gadget 兜底与 Hook 私有视图回读门禁 |
+| [0146-stolen-byte-relative-instruction-fail-closed.md](0146-stolen-byte-relative-instruction-fail-closed.md) | ADR-0146: Stolen Bytes 拒绝 RIP 相对与相对分支指令 |
+| [0147-messagebox-reentrancy-gate.md](0147-messagebox-reentrancy-gate.md) | ADR-0147: MessageBoxW 调用的并发重入门禁 |
+| [0157-exception-reporter-drain-and-wsk-completion-uaf-bsod-0xd1.md](0157-exception-reporter-drain-and-wsk-completion-uaf-bsod-0xd1.md) | ADR-0157: 异常上报组件卸载排空屏障与彻底根除 WSK 完成例程 UAF 引发的 BugCheck 0xD1 |
+| [0158-plan2-x1-stack-shadow-space-restore.md](0158-plan2-x1-stack-shadow-space-restore.md) | ADR-0158: 方案2 X1 私有栈恢复与公共影子空间补偿 |
+| [0159-shellcode-mode-and-unified-deep-unwind-switch.md](0159-shellcode-mode-and-unified-deep-unwind-switch.md) | ADR-0159: Shellcode 调用模式与统一深层展开开关 |
+| [0172-dxgk-hash-resolution-and-session-crypt-key-sync.md](0172-dxgk-hash-resolution-and-session-crypt-key-sync.md) | ADR-0172: dxgkrnl 导出表数值哈希解算与会话密钥失步根因规约 |
+| [0181-amd-npt-multi-page-exec-view-and-x2-sync.md](0181-amd-npt-multi-page-exec-view-and-x2-sync.md) | ADR-0181：AMD NPT 多页执行视图与 X2 补丁一致性修复 |
+| [ADR-0164-spoofcall-extended-abi-frame.md](ADR-0164-spoofcall-extended-abi-frame.md) | ADR-0164: SpoofCall 扩展参数帧与浮点 ABI |
+| [ADR-0165-spoofcall-cxx20-result-type.md](ADR-0165-spoofcall-cxx20-result-type.md) | ADR-0165: SpoofCall 返回类型推导兼容 C++20 |
+| [ADR-0166-spoofcall-convenience-macro.md](ADR-0166-spoofcall-convenience-macro.md) | ADR-0166: SpoofCall 便捷调用宏 |
+| [ADR-0167-message-text-stack-lifetime.md](ADR-0167-message-text-stack-lifetime.md) | ADR-0167: MessageBox 文本与类型改为调用栈局部状态 |
+| [ADR-0168-context-in-runtime-data.md](ADR-0168-context-in-runtime-data.md) | ADR-0168: 将 SpoofCall 上下文绑定到 UserVar 运行时数据 |
+| [ADR-0169-bound-spoof-function-scope.md](ADR-0169-bound-spoof-function-scope.md) | ADR-0169: 绑定作用域的通用 SpoofCall 函数对象 |
+| [ADR-0170-explicit-uservar-spoof-call-macro.md](ADR-0170-explicit-uservar-spoof-call-macro.md) | ADR-0170: 恢复显式 UserVar 的 SpoofCall 调用宏 |
+| [ADR-0171-auto-prepare-spoofcall.md](ADR-0171-auto-prepare-spoofcall.md) | ADR-0171: SpoofCall 自动准备运行时上下文 |
+| [ADR-0171-ucx-roothub-pdo-direct-urb-and-handleless-winusb.md](ADR-0171-ucx-roothub-pdo-direct-urb-and-handleless-winusb.md) | ADR-0171: USB 传输层零 IOCTL 内存管道扫描与 WinUsb 句柄电源状态机修正 |
+| [ADR-0172-shellcode-static-arena-and-reentry-gate.md](ADR-0172-shellcode-static-arena-and-reentry-gate.md) | ADR-0172: Shellcode 单页静态 Arena、深层保存区隔离与按槽位函数表加密 |
+| [ADR-0173-shellcode-native-current-stack-alignment-fix.md](ADR-0173-shellcode-native-current-stack-alignment-fix.md) | ADR-0173: Shellcode Native 当前栈路径 ABI 对齐修复 |
+| [ADR-0174-shellcode-deep-unwind-return-stack-restore-fix.md](ADR-0174-shellcode-deep-unwind-return-stack-restore-fix.md) | ADR-0174: Shellcode Deep Unwind 返回路径栈帧恢复修复 |
+| [ADR-0178-x1-private-stack-frame-copyback.md](ADR-0178-x1-private-stack-frame-copyback.md) | ADR-0178: X1 深层私有栈返回前回写原生保存帧 |
+| [ADR-0179-vmcall-hook-deferred-driver-events.md](ADR-0179-vmcall-hook-deferred-driver-events.md) | ADR-0179：VMCALL Hook 延迟事件回调到 Machenike 驱动 |
+| [ADR-0180-x2-midfunction-original-rsp-anchor.md](ADR-0180-x2-midfunction-original-rsp-anchor.md) | ADR-0180: X2 中段挂钩的原生栈锚点与返回地址诊断修复 |
+| [ADR-0181-x2-deep-unwind-failsafe.md](ADR-0181-x2-deep-unwind-failsafe.md) | ADR-0181：X2 深度模式崩溃隔离门禁 |
+| [ADR-0182-x2-shared-log-page.md](ADR-0182-x2-shared-log-page.md) | ADR-0182：X2 共享区无锁环形日志队列 |
+| [ADR-0185-eth-usb-reassembly-desync-recovery.md](ADR-0185-eth-usb-reassembly-desync-recovery.md) | ADR-0185：以太网组装竞态与 USB FIFO 失步恢复闭环 |
+| [ADR-0186-driver-auth-failure-reporting.md](ADR-0186-driver-auth-failure-reporting.md) | ADR-0186：驱动鉴权失败源点异常上报 |

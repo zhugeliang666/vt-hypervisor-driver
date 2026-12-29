@@ -306,7 +306,7 @@ void write_vmcs_guest_fields() {
   vmx_vmwrite(VMCS_GUEST_SYSENTER_CS,      __readmsr(IA32_SYSENTER_CS));
   vmx_vmwrite(VMCS_GUEST_SYSENTER_ESP,     __readmsr(IA32_SYSENTER_ESP));
   vmx_vmwrite(VMCS_GUEST_SYSENTER_EIP,     __readmsr(IA32_SYSENTER_EIP));
-  vmx_vmwrite(VMCS_GUEST_DEBUGCTL,         __readmsr(IA32_DEBUGCTL) & (~(IA32_DEBUGCTL_LBR_FLAG || IA32_DEBUGCTL_BTS_FLAG)));
+  vmx_vmwrite(VMCS_GUEST_DEBUGCTL,         __readmsr(IA32_DEBUGCTL) & (~static_cast<uint64_t>(IA32_DEBUGCTL_LBR_FLAG | IA32_DEBUGCTL_BTS_FLAG)));
   vmx_vmwrite(VMCS_GUEST_PAT,              __readmsr(IA32_PAT));
   //vmx_vmwrite(VMCS_GUEST_PERF_GLOBAL_CTRL, __readmsr(IA32_PERF_GLOBAL_CTRL));
 
@@ -321,14 +321,15 @@ void write_vmcs_guest_fields() {
 
   vmx_vmwrite(VMCS_GUEST_VMX_PREEMPTION_TIMER_VALUE, MAXULONG64);
 
-  //锟斤拷锟斤拷RTTI
-  ia32_rtit_ctl_register rtti = { 0 };
-  vmx_vmwrite(VMCS_GUEST_RTIT_CTL, rtti.flags);
-  //锟斤拷锟斤拷DEBUGCTL
-  ia32_debugctl_register Debugctl = { 0 };
-  vmx_vmwrite(VMCS_GUEST_DEBUGCTL, Debugctl.flags);
-
-  
+  int leaf7[4] = {};
+  __cpuidex(leaf7, 7, 0);
+  if ((leaf7[1] & (1 << 25)) != 0) {
+    ia32_rtit_ctl_register rtti = { 0 };
+    vmx_vmwrite(VMCS_GUEST_RTIT_CTL, rtti.flags);
+  }
+  if ((leaf7[3] & (1 << 19)) != 0) {
+    vmx_vmwrite(VMCS_GUEST_LBR_CTL, 0);
+  }
 }
 
 } // namespace hv

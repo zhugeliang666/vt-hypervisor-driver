@@ -466,7 +466,7 @@ EXTERN_C NTSTATUS  DriverMain(IN PDRIVER_OBJECT DriverObject,
 	bool any_launched = false;
 	if (hv::g_ghv && hv::g_ghv->vcpus) {
 		for (ULONG i = 0; i < hv::g_ghv->vcpu_count; ++i) {
-			if (hv::g_ghv->vcpus[i].svm.launched) {
+			if (hv::g_ghv->vcpus[i].cpu_virtualized || hv::g_ghv->vcpus[i].svm.launched) {
 				any_launched = true;
 				break;
 			}

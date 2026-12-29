@@ -206,6 +206,9 @@ ept_pde* get_ept_pde(vcpu_ept_data& ept, uint64_t physical_address);
 ept_pte* get_ept_pte(vcpu_ept_data& ept,
     uint64_t physical_address, bool force_split = false);
 
+// 为 >=512 GiB 高物理地址（如 Above 4G BAR）按需建立动态 EPT 2 MiB 恒等映射
+bool ensure_ept_mapped(vcpu_ept_data& ept, uint64_t physical_address);
+
 // split a 2MB EPT PDE so that it points to an EPT PT
 void split_ept_pde(vcpu_ept_data& ept, ept_pde_2mb* pde_2mb);
 
@@ -223,7 +226,6 @@ vcpu_ept_hook_node* find_ept_hook(vcpu_ept_data& ept, uint64_t original_page_pfn
 
 bool install_bp_hook(vcpu_ept_data& ept, uint64_t cr3, uint64_t original_va, uint64_t fake_va,bool is_cr3_monitor_hook);
 
-void remove_bp_hook(vcpu_ept_data& ept, uint64_t cr3, uint64_t original_va);
 
 vcpu_bp_hook_node* find_bp_hook(vcpu_ept_data& ept, uint64_t cr3, uint64_t original_va);
 } // namespace hv

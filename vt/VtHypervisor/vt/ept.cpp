@@ -83,6 +83,9 @@ void prepare_ept(vcpu_ept_data& ept) {
           pde.page_frame_number, true);
     }
   }
+
+  // 静态预拆首 2 MiB（0x0..0x1FFFFF）为 512 x 4 KiB PTE，精确匹配 Fixed MTRR 与低端 RAM/MMIO
+  split_ept_pde(ept, &ept.pds_2mb[0][0]);
 }
 
 // 更新 the memory types in the EPT paging structures based on the MTRRs.
@@ -137,30 +140,129 @@ void set_ept_memory_type(vcpu_ept_data& ept, uint8_t const memory_type) {
   }
 }
 
+static uint64_t ept_max_physical_address_limit() {
+  int regs[4] = {};
+  __cpuid(regs, 0x80000000);
+  uint32_t max_phys_bits = 39;
+  if (static_cast<uint32_t>(regs[0]) >= 0x80000008u) {
+    __cpuid(regs, 0x80000008);
+    uint32_t const bits = static_cast<uint32_t>(regs[0] & 0xFFu);
+    if (bits >= 36 && bits <= 52)
+      max_phys_bits = bits;
+  }
+  return (max_phys_bits >= 52) ? ~0ull : ((1ull << max_phys_bits) - 1ull);
+}
+
 // 获取 the corresponding EPT PDPTE for a given physical 地址
 ept_pdpte* get_ept_pdpte(vcpu_ept_data& ept, uint64_t const physical_address) {
   pml4_virtual_address const addr = { reinterpret_cast<void*>(physical_address) };
 
-  if (addr.pml4_idx != 0)
+  if (addr.pml4_idx == 0) {
+    if (addr.pdpt_idx >= ept_pd_count)
+      return nullptr;
+    return &ept.pdpt[addr.pdpt_idx];
+  }
+
+  auto const& pml4e = ept.pml4[addr.pml4_idx];
+  if (!pml4e.read_access && !pml4e.write_access && !pml4e.execute_access)
     return nullptr;
 
-  if (addr.pdpt_idx >= ept_pd_count)
-    return nullptr;
-
-  return &ept.pdpt[addr.pdpt_idx];
+  auto const pdpt = reinterpret_cast<ept_pdpte*>(
+    host_physical_memory_base + (pml4e.page_frame_number << 12));
+  return &pdpt[addr.pdpt_idx];
 }
 
 // 获取 the corresponding EPT PDE for a given physical 地址
 ept_pde* get_ept_pde(vcpu_ept_data& ept, uint64_t const physical_address) {
   pml4_virtual_address const addr = { reinterpret_cast<void*>(physical_address) };
 
-  if (addr.pml4_idx != 0)
+  if (addr.pml4_idx == 0) {
+    if (addr.pdpt_idx >= ept_pd_count)
+      return nullptr;
+    return &ept.pds[addr.pdpt_idx][addr.pd_idx];
+  }
+
+  auto const pdpte = get_ept_pdpte(ept, physical_address);
+  if (!pdpte || (!pdpte->read_access && !pdpte->write_access && !pdpte->execute_access))
     return nullptr;
 
-  if (addr.pdpt_idx >= ept_pd_count)
-    return nullptr;
+  auto const pd = reinterpret_cast<ept_pde*>(
+    host_physical_memory_base + (pdpte->page_frame_number << 12));
+  return &pd[addr.pd_idx];
+}
 
-  return &ept.pds[addr.pdpt_idx][addr.pd_idx];
+bool ensure_ept_mapped(vcpu_ept_data& ept, uint64_t const physical_address) {
+  if (physical_address > ept_max_physical_address_limit())
+    return false;
+
+  pml4_virtual_address const addr = { reinterpret_cast<void*>(physical_address) };
+  if (addr.pml4_idx == 0 && addr.pdpt_idx < ept_pd_count)
+    return false;
+
+  auto& pml4e = ept.pml4[addr.pml4_idx];
+  if (!pml4e.read_access && !pml4e.write_access && !pml4e.execute_access) {
+    if (addr.pml4_idx == 0 || ept.num_used_free_pages >= ept_free_page_count)
+      return false;
+    size_t const page_idx = ept.num_used_free_pages++;
+    memset(ept.free_pages[page_idx], 0, 0x1000);
+    pml4e.flags = 0;
+    pml4e.read_access = 1;
+    pml4e.write_access = 1;
+    pml4e.execute_access = 1;
+    pml4e.user_mode_execute = 1;
+    pml4e.page_frame_number = ept.free_page_pfns[page_idx];
+  }
+
+  auto const pdpte = get_ept_pdpte(ept, physical_address);
+  if (!pdpte)
+    return false;
+
+  if (!pdpte->read_access && !pdpte->write_access && !pdpte->execute_access) {
+    if (ept.num_used_free_pages >= ept_free_page_count)
+      return false;
+    size_t const page_idx = ept.num_used_free_pages++;
+    auto const dyn_pd = reinterpret_cast<ept_pde_2mb*>(ept.free_pages[page_idx]);
+    uint64_t const base_2mb_pfn = (static_cast<uint64_t>(addr.pml4_idx) << 18) |
+                                  (static_cast<uint64_t>(addr.pdpt_idx) << 9);
+    for (size_t i = 0; i < 512; ++i) {
+      auto& pde = dyn_pd[i];
+      pde.flags = 0;
+      pde.read_access = 1;
+      pde.write_access = 1;
+      pde.execute_access = 1;
+      pde.large_page = 1;
+      pde.user_mode_execute = 1;
+      pde.memory_type = MEMORY_TYPE_UNCACHEABLE;
+      pde.page_frame_number = base_2mb_pfn + i;
+    }
+    pdpte->flags = 0;
+    pdpte->read_access = 1;
+    pdpte->write_access = 1;
+    pdpte->execute_access = 1;
+    pdpte->user_mode_execute = 1;
+    pdpte->page_frame_number = ept.free_page_pfns[page_idx];
+    return true;
+  }
+
+  auto const pde_2mb = reinterpret_cast<ept_pde_2mb*>(get_ept_pde(ept, physical_address));
+  if (!pde_2mb)
+    return false;
+
+  if (!pde_2mb->read_access && !pde_2mb->write_access && !pde_2mb->execute_access) {
+    pde_2mb->flags = 0;
+    pde_2mb->read_access = 1;
+    pde_2mb->write_access = 1;
+    pde_2mb->execute_access = 1;
+    pde_2mb->large_page = 1;
+    pde_2mb->user_mode_execute = 1;
+    pde_2mb->memory_type = MEMORY_TYPE_UNCACHEABLE;
+    pde_2mb->page_frame_number = (static_cast<uint64_t>(addr.pml4_idx) << 18) |
+                                 (static_cast<uint64_t>(addr.pdpt_idx) << 9) |
+                                 static_cast<uint64_t>(addr.pd_idx);
+    return true;
+  }
+
+  return false;
 }
 
 // 获取 the corresponding EPT PTE for a given physical 地址
@@ -168,13 +270,11 @@ ept_pte* get_ept_pte(vcpu_ept_data& ept,
     uint64_t const physical_address, bool const force_split) {
   pml4_virtual_address const addr = { reinterpret_cast<void*>(physical_address) };
 
-  if (addr.pml4_idx != 0)
+  auto const pde_ptr = get_ept_pde(ept, physical_address);
+  if (!pde_ptr)
     return nullptr;
 
-  if (addr.pdpt_idx >= ept_pd_count)
-    return nullptr;
-
-  auto& pde_2mb = ept.pds_2mb[addr.pdpt_idx][addr.pd_idx];
+  auto& pde_2mb = *reinterpret_cast<ept_pde_2mb*>(pde_ptr);
 
   if (pde_2mb.large_page) {
     if (!force_split)
@@ -188,7 +288,7 @@ ept_pte* get_ept_pte(vcpu_ept_data& ept,
   }
 
   auto const pt = reinterpret_cast<ept_pte*>(host_physical_memory_base
-    + (ept.pds[addr.pdpt_idx][addr.pd_idx].page_frame_number << 12));
+    + (pde_ptr->page_frame_number << 12));
 
   return &pt[addr.pt_idx];
 }
@@ -406,48 +506,6 @@ bool install_bp_hook(vcpu_ept_data& ept, uint64_t cr3, uint64_t original_va, uin
     hook_node->fake_guest_va = fake_va;
     hook_node->is_cr3_monitor_hook = is_cr3_monitor_hook;
     return true;
-}
-
-void remove_bp_hook(vcpu_ept_data& ept, uint64_t cr3, uint64_t original_va)
-{
-    if (!ept.bp_hooks.active_list_head)
-        return;
-
-    // the head is the 目标 node
-    if (ept.bp_hooks.active_list_head->origin_guest_va == original_va) {
-        auto const new_head = ept.bp_hooks.active_list_head->next;
-
-        // add to the 释放 list
-        ept.bp_hooks.active_list_head->next = ept.bp_hooks.free_list_head;
-        ept.bp_hooks.free_list_head = ept.bp_hooks.active_list_head;
-
-        // 卸载移除 from the active list
-        ept.bp_hooks.active_list_head = new_head;
-    }
-    else {
-        auto prev = ept.bp_hooks.active_list_head;
-
-        // search for the node BEFORE the 目标 node (prev if this was doubly)
-        while (prev->next) {
-            if (prev->next->origin_guest_va == original_va && prev->next->cr3 == cr3)
-                break;
-
-            prev = prev->next;
-        }
-
-        if (!prev->next)
-            return;
-
-        auto const new_next = prev->next->next;
-
-        // add to the 释放 list
-        prev->next->next = ept.bp_hooks.free_list_head;
-        ept.bp_hooks.free_list_head = prev->next;
-
-        // 卸载移除 from the active list
-        prev->next = new_next;
-    }
-
 }
 
 vcpu_bp_hook_node* find_bp_hook(vcpu_ept_data& ept, uint64_t cr3, uint64_t original_va)
