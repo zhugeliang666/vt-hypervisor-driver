@@ -1294,7 +1294,6 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskRegister failed, status=0x%08X", InitStatus);
         Transport_SetLastErrorFormat("[TCP:WskRegister] WskRegister failed (status=0x%08X)", InitStatus);
-        ExceptionReporter_ReportFormat("WskServerThread_WskRegister", InitStatus, "WskRegister failed (status=0x%08X)", InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
@@ -1308,7 +1307,6 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskCaptureProviderNPI failed, status=0x%08X", InitStatus);
         Transport_SetLastErrorFormat("[TCP:WskNpi] WskCaptureProviderNPI failed (status=0x%08X)", InitStatus);
-        ExceptionReporter_ReportFormat("WskServerThread_WskCaptureNPI", InitStatus, "WskCaptureProviderNPI failed (status=0x%08X)", InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
@@ -1322,7 +1320,6 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskSyncSocket (Listen) failed, status=0x%08X", InitStatus);
         Transport_SetLastErrorFormat("[TCP:Socket] WskSyncSocket failed (status=0x%08X)", InitStatus);
-        ExceptionReporter_ReportFormat("WskServerThread_WskSocket", InitStatus, "WskSyncSocket(Listen) failed on port %u (status=0x%08X)", Server->Port, InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);
@@ -1340,7 +1337,6 @@ static VOID WskServerThread(_In_ PVOID Context)
     {
         DBG("WskServerThread: WskSyncBind to port %u failed, status=0x%08X", Server->Port, InitStatus);
         Transport_SetLastErrorFormat("[TCP:WskBind] WskSyncBind to port %u failed (status=0x%08X)", Server->Port, InitStatus);
-        ExceptionReporter_ReportFormat("WskServerThread_WskBind", InitStatus, "WskSyncBind to port %u failed (status=0x%08X)", Server->Port, InitStatus);
         Server->InitStatus = InitStatus;
         Server->fRunning = FALSE;
         UserVar->Func.KeSetEvent(&Server->InitEvent, IO_NO_INCREMENT, FALSE);

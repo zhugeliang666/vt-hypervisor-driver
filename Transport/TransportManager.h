@@ -114,6 +114,7 @@ class TransportManager
     static BOOLEAN IsUsbMode(VOID);
     static ULONG GetDiscoveredClientIp(VOID);
     static const char *GetLastErrorDesc(VOID);
+    static BOOLEAN HasLastErrorDesc(VOID);
     static VOID SetLastErrorDesc(const char *desc);
     static VOID SetLastErrorFormat(const char *fmt, ...);
 };
@@ -126,6 +127,7 @@ extern "C"
     ULONG64 Transport_GetSessionCryptKey(VOID);
     VOID Transport_SetSessionCryptKey(ULONG64 CryptKey);
     const char *Transport_GetLastErrorDesc(VOID);
+    BOOLEAN Transport_HasLastErrorDesc(VOID);
     VOID Transport_SetLastErrorDesc(const char *desc);
     VOID Transport_SetLastErrorFormat(const char *fmt, ...);
 #ifdef __cplusplus

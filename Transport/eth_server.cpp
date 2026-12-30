@@ -1972,15 +1972,15 @@ static VOID EthServer_DmFatal(_In_ ULONG Reason, _In_ NTSTATUS Status)
 
     DBG("[x] EthServer: DirectMiniport channel FAILED (reason=%u, status=0x%08X) -> fail flag set, R3 must DeleteService",
         Reason, Status);
-    ExceptionReporter::ReportFormat("EthServer::DirectMiniportFatal", Status,
-                                    "DirectMiniport channel unavailable: reason=%u status=0x%08X; device kept, "
-                                    "waiting for loader to delete service",
-                                    Reason, Status);
 
     if (InterlockedCompareExchange(&g_fInitCompleted, 0, 0) != 0 &&
         InterlockedCompareExchange(&g_fStopInProgress, 0, 0) == 0 &&
         EnsureEthGlobalEventsInit(ETH_USER_VAR))
     {
+        ExceptionReporter::ReportFormat("EthServer::DirectMiniportFatal", Status,
+                                        "DirectMiniport channel unavailable: reason=%u status=0x%08X; device kept, "
+                                        "waiting for loader to delete service",
+                                        Reason, Status);
         if (InterlockedCompareExchange(&g_fFatalTeardownActive, 1, 0) == 0)
         {
             KeClearEvent(&g_FatalTeardownDoneEvent);
@@ -2642,9 +2642,7 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
     {
         g_EthServer.fRunning = FALSE;
         DBG("[EthServer] NdisRegisterProtocolDriver(i225v) failed: 0x%08X", Status);
-        ExceptionReporter::ReportFormat("EthServer_Init", Status,
-                                        "NdisRegisterProtocolDriver(i225v) failed: status=0x%08X",
-                                        Status);
+        TransportManager::SetLastErrorFormat("[ETH:Init] NdisRegisterProtocolDriver(i225v) failed (status=0x%08X)", Status);
         EthServer_Stop(UserVar);
         return Status;
     }
@@ -2662,10 +2660,6 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
             cBind, c8023, lastMedia, lastOpenSt, lastDmSt, lastFilterSt);
         TransportManager::SetLastErrorFormat(
             "[ETH:Init] Failed to start Ethernet server (0xC00000A3, bindCalls=%ld, 8023=%ld, skipMedia=%ld, openSt=0x%08X, dmSt=0x%08X, filterSt=0x%08X)",
-            cBind, c8023, lastMedia, lastOpenSt, lastDmSt, lastFilterSt);
-        ExceptionReporter::ReportFormat(
-            "EthServer_Init", STATUS_DEVICE_NOT_READY,
-            "No 802.3 adapter attached to DirectMiniport (bindCalls=%ld, 8023=%ld, skipMedia=%ld, openSt=0x%08X, dmSt=0x%08X, filterSt=0x%08X)",
             cBind, c8023, lastMedia, lastOpenSt, lastDmSt, lastFilterSt);
         EthServer_DmFatal(MK_DM_FAIL_RESOLVE, STATUS_DEVICE_NOT_READY);
         EthServer_Stop(UserVar);
@@ -2696,8 +2690,7 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
         if (!NT_SUCCESS(RefStatus) || !g_EthServer.pWorkerThread)
         {
             DBG("[EthServer] ObReferenceObjectByHandle(WorkerThread) failed: 0x%08X", RefStatus);
-            ExceptionReporter::ReportFormat("EthServer_Init", RefStatus,
-                                            "ObReferenceObjectByHandle(WorkerThread) failed: status=0x%08X", RefStatus);
+            TransportManager::SetLastErrorFormat("[ETH:Init] ObReferenceObjectByHandle(WorkerThread) failed (status=0x%08X)", RefStatus);
             EthServer_Stop(UserVar);
             return NT_SUCCESS(RefStatus) ? STATUS_UNSUCCESSFUL : RefStatus;
         }
@@ -2705,8 +2698,7 @@ NTSTATUS EthServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_ USHORT Et
     else
     {
         DBG("[EthServer] Failed to create worker thread: 0x%08X", ThreadStatus);
-        ExceptionReporter::ReportFormat("EthServer_Init", ThreadStatus,
-                                        "PsCreateSystemThread failed: status=0x%08X", ThreadStatus);
+        TransportManager::SetLastErrorFormat("[ETH:Init] PsCreateSystemThread failed (status=0x%08X)", ThreadStatus);
         EthServer_Stop(UserVar);
         return ThreadStatus;
     }

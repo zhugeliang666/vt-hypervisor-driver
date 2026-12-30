@@ -798,7 +798,7 @@ static NTSTATUS MkRpc_HandleClose(_In_ PLEECHRPC_MSG_HDR pReq, _Out_ PUCHAR *ppb
 {
     DBG("MkRpc_HandleClose: Closing ClientId=%u", pReq->dwRpcClientID);
     LeechRPC_LcHandle_Close(pReq->dwRpcClientID, FALSE);
-    DrvSecurity::ResetChallengeState();
+    DrvSecurity::ResetChallengeSlot(pReq->dwRpcClientID);
 
     PLEECHRPC_MSG_HDR pRsp = NULL;
     if (pbDirectOut && cbDirectOutMax >= sizeof(LEECHRPC_MSG_HDR))

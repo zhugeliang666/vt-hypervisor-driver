@@ -1390,7 +1390,7 @@ VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
         "\xF0\x9F\x9B\x91 状态代码：<code>0x%08X</code> (%s)\r\n"
         "------------------------------------\r\n"
         "\xF0\x9F\x93\x8B 诊断详情：\r\n"
-        "<pre><code class=\"language-text\">%s</code></pre>";
+        "<pre>%s</pre>";
 
     int plainLen = _snprintf_s(plainData, 1024, _TRUNCATE, cardFmt,
                                title, categoryName,

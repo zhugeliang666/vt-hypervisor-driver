@@ -532,9 +532,9 @@ static std::string BuildReportCard(const char *gameName, const char *appVer, con
     card += ")\r\n"
             "------------------------------------\r\n"
             "\xF0\x9F\x93\x8B 诊断详情：\r\n"
-            "<pre><code class=\"language-text\">";
+            "<pre>";
     card += EscapeHtml(detail);
-    card += "</code></pre>";
+    card += "</pre>";
     return card;
 }
 

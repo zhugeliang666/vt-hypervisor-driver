@@ -81,8 +81,9 @@ E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\v
 2. **跨环启动与内存锚点契约（`ADR-0029` / `ADR-0044` / `ADR-0045` / `ADR-0196`）**：
    - 废除 HexPayload 路径，采用用户态 `.data` 节 16B 对齐 `DRV_USER_PAYLOAD_ANCHOR` + 动态 `Tag0/Tag1` + RC4 密文在 `DispatchCreate` 阶段由内核直读并物理清零。
    - `DRV_BOOT_CONFIG` 严格保持 **36 字节**（`Core/Common.h:269-280`，`#pragma pack(push, 1)`，无 `static_assert`；120 字节对齐约束属于 `ShellcodeParams`），扩展字段置于 `DRV_BOOT_CONFIG_EX` 尾部并受 `DRV_BOOT_FLAG_EXTENDED_CONFIG` 门控。
-3. **KDF 动态会话密钥与租约（`ADR-0031` / `ADR-0194` / `ADR-0197`）**：
-   - WSK/UDP 传输层由 `SessionToken` 经 `SipHash-2-4` 派生 `SessionCryptKey`；ETH/USB 依据 `ADR-0197` 显式豁免载荷流加密。
+3. **KDF 动态会话密钥、租约与严格心跳挑战（`ADR-0031` / `ADR-0194` / `ADR-0197` / `ADR-0204`）**：
+   - WSK/UDP 传输层由 `SessionToken` 经 `SipHash-2-4` 派生 `SessionCryptKey`；ETH/USB 依据 `ADR-0197` 显式豁免载荷流加密；
+   - 心跳挑战为 16 槽按 `dwRpcClientID` 隔离，拒绝 `ClientId=0`，仅 `PING_REQ(qwResponse=0)` 可建握，关闭连接仅调 `ResetChallengeSlot`（`ADR-0204`）。
 4. **Per-CPU PTE 物理读写引擎（`ADR-0199`）**：
    - 4096 槽 Per-CPU 零锁窗口 + CPUID `MAXPHYADDR` + $O(\log N)$ RAM 二分白名单校验，禁止热路径 SEH。
 5. **VT / SVM 与 R3 SpoofCall ABI（`ADR-0055` / `ADR-0061` / `ADR-0175`~`0181`）**：
@@ -93,7 +94,7 @@ E:\Program_Tools\signTool\bin\CSignTool.exe sign /r test /f "E:\Project\kernel\v
 ## 五、 高频红线与 ADR 索引
 
 > [!CAUTION]
-> 完整 **207 篇** ADR 索引（全覆盖，0 断链）与负向知识见 [`docs/decisions/README.md`](docs/decisions/README.md)，以下为最高频蓝屏/检测红线：
+> 完整 **209 篇** ADR 索引（全覆盖，0 断链）与负向知识见 [`docs/decisions/README.md`](docs/decisions/README.md)，以下为最高频蓝屏/检测红线：
 
 1. **Zero IAT 与纯游离 MDL 内存** → `ADR-0001` / `ADR-0006` / `ADR-0034`
    - 严禁调用 `ExAllocatePoolWithTag` 大池或写 `_MMPFN`（PatchGuard `0x109`）；统一使用 `MmAllocatePagesForMdl` 或复用宿主页（`ADR-0041`/`0042`）。

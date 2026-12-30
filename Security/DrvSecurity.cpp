@@ -523,7 +523,7 @@ struct DRV_CHALLENGE_SLOT
     ULONG64 LastTick;
 };
 
-static constexpr ULONG kMaxChallengeSlots = 8;
+static constexpr ULONG kMaxChallengeSlots = 16;
 static DRV_CHALLENGE_SLOT s_ChallengeSlots[kMaxChallengeSlots] = {};
 static volatile LONG s_ChallengeSlotLock = 0;
 
@@ -578,6 +578,25 @@ VOID DrvSecurity::ResetChallengeState()
     ReleaseChallengeSlotLock();
 }
 
+VOID DrvSecurity::ResetChallengeSlot(ULONG dwRpcClientID)
+{
+    if (dwRpcClientID == 0)
+    {
+        return;
+    }
+    AcquireChallengeSlotLock();
+    for (ULONG i = 0; i < kMaxChallengeSlots; ++i)
+    {
+        DRV_CHALLENGE_SLOT *s = &s_ChallengeSlots[i];
+        if (s->InUse && s->ClientId == dwRpcClientID)
+        {
+            RtlZeroMemory(s, sizeof(*s));
+            break;
+        }
+    }
+    ReleaseChallengeSlotLock();
+}
+
 static ULONG64 ComputeChallengeResponseRaw(ULONG64 qwChallenge, ULONG64 qwKey)
 {
     // 基于 SipHash-2-4 轮函数的非线性映射单向哈希
@@ -620,24 +639,26 @@ static __forceinline ULONG64 GetRandomChallengeSeed()
     return (qpc ^ __rdtsc()) | 1;
 }
 
-BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse,
-                                               ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut,
-                                               BOOLEAN fAllowNewHandshake, ULONG dwRpcClientID)
+__declspec(noinline) BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse,
+                                                                     ULONG64 *pqwDriverChallengeOut, ULONG64 *pqwDriverResponseOut,
+                                                                     BOOLEAN fAllowNewHandshake, ULONG dwRpcClientID)
 {
 #if !ENABLE_AUTH
     UNREFERENCED_PARAMETER(qwClientResponse);
     UNREFERENCED_PARAMETER(fAllowNewHandshake);
-    UNREFERENCED_PARAMETER(dwRpcClientID);
     ULONG64 curKey = TransportManager::GetSessionCryptKey();
     ULONG64 newDriverChallenge = GetRandomChallengeSeed();
 
-    AcquireChallengeSlotLock();
-    DRV_CHALLENGE_SLOT *slot = FindOrAllocChallengeSlotLocked(dwRpcClientID, __rdtsc());
-    slot->PrevChallenge = slot->CurChallenge;
-    slot->CurChallenge = newDriverChallenge;
-    slot->HandshakeInitialized = 1;
-    slot->FailCount = 0;
-    ReleaseChallengeSlotLock();
+    if (dwRpcClientID != 0)
+    {
+        AcquireChallengeSlotLock();
+        DRV_CHALLENGE_SLOT *slot = FindOrAllocChallengeSlotLocked(dwRpcClientID, __rdtsc());
+        slot->PrevChallenge = slot->CurChallenge;
+        slot->CurChallenge = newDriverChallenge;
+        slot->HandshakeInitialized = 1;
+        slot->FailCount = 0;
+        ReleaseChallengeSlotLock();
+    }
 
     if (pqwDriverChallengeOut)
         *pqwDriverChallengeOut = newDriverChallenge;
@@ -649,7 +670,9 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
 #else
     BOOLEAN result = FALSE;
     BOOLEAN fReportKeyZero = FALSE;
+    BOOLEAN fReportInvalidClientId = FALSE;
     BOOLEAN fReportMismatch = FALSE;
+    BOOLEAN fSlotUninitialized = FALSE;
     ULONG64 expectedClientRsp = 0;
     ULONG64 outDriverChallenge = 0;
     ULONG64 outDriverResponse = 0;
@@ -661,6 +684,10 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
     {
         fReportKeyZero = TRUE;
     }
+    else if (dwRpcClientID == 0)
+    {
+        fReportInvalidClientId = TRUE;
+    }
     else
     {
         ULONG64 nowTick = __rdtsc();
@@ -669,8 +696,8 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
         AcquireChallengeSlotLock();
         DRV_CHALLENGE_SLOT *slot = FindOrAllocChallengeSlotLocked(dwRpcClientID, nowTick);
 
-        // 首次握手阶段：该槽尚未初始化，或新连接首包 PING_REQ (qwClientResponse == 0) 重新发起握手
-        if (!slot->HandshakeInitialized || (fAllowNewHandshake && qwClientResponse == 0))
+        // 分支 A：唯一合法建握/重握手入口（PING_REQ 且 qwClientResponse == 0）
+        if (fAllowNewHandshake && qwClientResponse == 0)
         {
             slot->PrevChallenge = 0;
             slot->CurChallenge = nextSeed;
@@ -681,6 +708,23 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
             outDriverResponse = ComputeChallengeResponseRaw(qwClientChallenge, curKey);
             result = TRUE;
         }
+        // 分支 B：未初始化槽收到非新握手包（如跳过 PING_REQ 或槽位被重置后到达的旧 KEEPALIVE_REQ）
+        else if (!slot->HandshakeInitialized)
+        {
+            LONG failCount = ++slot->FailCount;
+            reportedFailCount = failCount;
+            fSlotUninitialized = TRUE;
+            if (failCount >= 2)
+            {
+                fReportMismatch = TRUE;
+            }
+            if (failCount >= 3)
+            {
+                RtlZeroMemory(slot, sizeof(*slot));
+            }
+            result = FALSE;
+        }
+        // 分支 C：已初始化槽校验
         else
         {
             expectedClientRsp = ComputeChallengeResponseRaw(slot->CurChallenge, curKey);
@@ -706,7 +750,7 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
             }
             else
             {
-                // 真正失配：递增当前槽 FailCount（不再置零 HandshakeInitialized，杜绝 0->1->0->1 死循环）
+                // 真正失配：递增当前槽 FailCount，满 3 次仅清空当前失步槽位
                 LONG failCount = ++slot->FailCount;
                 reportedFailCount = failCount;
                 if (failCount >= 2)
@@ -715,33 +759,35 @@ BOOLEAN DrvSecurity::VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG6
                 }
                 if (failCount >= 3)
                 {
-                    // 仅重置当前失步槽位，避免误杀其他正常并发会话
-                    slot->InUse = 0;
-                    slot->HandshakeInitialized = 0;
-                    slot->FailCount = 0;
-                    slot->CurChallenge = 0;
-                    slot->PrevChallenge = 0;
+                    RtlZeroMemory(slot, sizeof(*slot));
                 }
+                result = FALSE;
             }
         }
         ReleaseChallengeSlotLock();
     }
     VMProtectEnd();
 
-    // 严禁持有自旋锁调用日志/上报例程
+    // 严禁持有自旋锁或在 VMP 块内调用日志/上报例程
     if (fReportKeyZero)
     {
         DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: SessionCryptKey is 0");
         ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_INVALID_DEVICE_STATE,
             "SessionCryptKey is 0 during handshake challenge");
     }
+    else if (fReportInvalidClientId)
+    {
+        DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: Invalid ClientId=0 during heartbeat challenge");
+        ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_ACCESS_DENIED,
+            "Invalid ClientId=0 during heartbeat challenge");
+    }
     else if (fReportMismatch)
     {
-        DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: Challenge response mismatch! ClientId=%u Fail=%ld Got=0x%016llX Expected=0x%016llX",
-            dwRpcClientID, reportedFailCount, qwClientResponse, expectedClientRsp);
+        DBG("[-] DrvSecurity::VerifyAndRefreshChallenge: Challenge response mismatch! ClientId=%u Fail=%ld Init=%d Got=0x%016llX Expected=0x%016llX",
+            dwRpcClientID, reportedFailCount, fSlotUninitialized ? 0 : 1, qwClientResponse, expectedClientRsp);
         ExceptionReporter::ReportFormat("DrvSecurity::VerifyAndRefreshChallenge", STATUS_WRONG_PASSWORD,
-            "Challenge mismatch: ClientId=%u Fail=%ld Got=0x%016llX Expected=0x%016llX KeySet=%d",
-            dwRpcClientID, reportedFailCount, qwClientResponse, expectedClientRsp, (curKey != 0) ? 1 : 0);
+            "Challenge mismatch: ClientId=%u Fail=%ld Init=%d Got=0x%016llX Expected=0x%016llX KeySet=%d",
+            dwRpcClientID, reportedFailCount, fSlotUninitialized ? 0 : 1, qwClientResponse, expectedClientRsp, (curKey != 0) ? 1 : 0);
     }
 
     if (result)

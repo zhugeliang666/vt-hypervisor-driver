@@ -1,5 +1,4 @@
 ﻿#include "Common.h"
-#include "ExceptionReporter.h"
 #include "RpcDispatcher.h"
 #include "TransportManager.h"
 
@@ -19,6 +18,11 @@ static volatile LONG g_lTransportMutexState = 0; // 0=未初始化, 1=初始化�
 static MACHENIKE_KERNEL_INTERFACE *g_pTransportUserVar = NULL;
 static CHAR g_szTransportLastError[160] = {0};
 
+BOOLEAN TransportManager::HasLastErrorDesc(VOID)
+{
+    return (g_szTransportLastError[0] != '\0') ? TRUE : FALSE;
+}
+
 const char *TransportManager::GetLastErrorDesc(VOID)
 {
     return g_szTransportLastError[0] ? g_szTransportLastError : "Transport start failed";
@@ -29,7 +33,6 @@ VOID TransportManager::SetLastErrorDesc(const char *desc)
     if (desc)
     {
         SafeStrncpy(g_szTransportLastError, sizeof(g_szTransportLastError), desc);
-        ExceptionReporter::Report("TransportManager::SetLastErrorDesc", STATUS_UNSUCCESSFUL, desc);
     }
     else
     {
@@ -54,8 +57,11 @@ VOID TransportManager::SetLastErrorFormat(const char *fmt, ...)
     }
     va_end(args);
     g_szTransportLastError[sizeof(g_szTransportLastError) - 1] = '\0';
+}
 
-    ExceptionReporter::Report("TransportManager::SetLastErrorFormat", STATUS_UNSUCCESSFUL, g_szTransportLastError);
+extern "C" BOOLEAN Transport_HasLastErrorDesc(VOID)
+{
+    return TransportManager::HasLastErrorDesc();
 }
 
 extern "C" const char *Transport_GetLastErrorDesc(VOID)
@@ -85,8 +91,6 @@ extern "C" VOID Transport_SetLastErrorFormat(const char *fmt, ...)
     }
     va_end(args);
     g_szTransportLastError[sizeof(g_szTransportLastError) - 1] = '\0';
-
-    ExceptionReporter::Report("Transport_SetLastErrorFormat", STATUS_UNSUCCESSFUL, g_szTransportLastError);
 }
 
 static BOOLEAN EnsureLockInit(VOID)

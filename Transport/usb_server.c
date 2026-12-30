@@ -1056,8 +1056,12 @@ static VOID UsbServer_WorkerThread(_In_ PVOID Context)
                         pbRsp = NULL;
                     }
 
-                    ExceptionReporter_ReportFormat("UsbServer_Dispatch", status,
-                        "MkRpc_DispatchCommandEx failed (tpMsg=0x%08X, status=0x%08X)", pHdr->tpMsg, status);
+                    if (!((pHdr->tpMsg == LEECHRPC_MSGTYPE_PING_REQ || pHdr->tpMsg == LEECHRPC_MSGTYPE_KEEPALIVE_REQ) &&
+                          status == STATUS_ACCESS_DENIED))
+                    {
+                        ExceptionReporter_ReportFormat("UsbServer_Dispatch", status,
+                            "MkRpc_DispatchCommandEx failed (tpMsg=0x%08X, status=0x%08X)", pHdr->tpMsg, status);
+                    }
 
                     // US-P1-7: 补齐 tpMsg / dwRpcClientID，满槽时先 Flush 再写入，绝不丢弃错误回包
                     LEECHRPC_MSG_HDR hdrErr = {0};
@@ -1396,8 +1400,6 @@ static NTSTATUS UsbServer_AutoDetectDeviceAndPipes(_In_ MACHENIKE_KERNEL_INTERFA
     if (!bQuiet)
     {
         DBG("UsbServer_AutoDetect: No MI_05 USB transport device found in system");
-        ExceptionReporter_ReportFormat("UsbServer_AutoDetect", STATUS_DEVICE_NOT_CONNECTED,
-            "No active WinUSB MI_05 device found in system");
     }
     return STATUS_DEVICE_NOT_CONNECTED;
 }
@@ -1426,7 +1428,7 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
     if (!NT_SUCCESS(status))
     {
         DBG("UsbServer_Init: Auto-detect failed, status=0x%08X", status);
-        if (Transport_GetLastErrorDesc()[0] == '\0')
+        if (!Transport_HasLastErrorDesc())
         {
             Transport_SetLastErrorDesc("[USB:AutoDetect] No active WinUSB MI_05 candidate interface found");
         }
@@ -1508,8 +1510,6 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             g_UsbServer.hDevice = NULL;
         }
         Transport_SetLastErrorDesc("[USB:Memory] Insufficient headless MDL pages or transfer MDLs for FastBuf");
-        ExceptionReporter_ReportFormat("UsbServer_Init_Memory", STATUS_INSUFFICIENT_RESOURCES,
-            "Insufficient headless MDL pages or transfer MDLs for USB FastBuf");
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1529,8 +1529,7 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             UserVar->Func.ZwClose(g_UsbServer.hDevice);
             g_UsbServer.hDevice = NULL;
         }
-        ExceptionReporter_ReportFormat("UsbServer_Init_ThreadApi", STATUS_PROCEDURE_NOT_FOUND,
-            "PsCreateSystemThread or PsThreadType missing in UserVar");
+        Transport_SetLastErrorDesc("[USB:Init] PsCreateSystemThread or PsThreadType missing in UserVar");
         return STATUS_PROCEDURE_NOT_FOUND;
     }
 
@@ -1558,8 +1557,7 @@ NTSTATUS UsbServer_Init(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar, _In_opt_ PMK_S
             UserVar->Func.ZwClose(g_UsbServer.hDevice);
             g_UsbServer.hDevice = NULL;
         }
-        ExceptionReporter_ReportFormat("UsbServer_Init_Thread", threadSt,
-            "PsCreateSystemThread failed: 0x%08X", threadSt);
+        Transport_SetLastErrorFormat("[USB:Init] PsCreateSystemThread failed (status=0x%08X)", threadSt);
         return NT_SUCCESS(threadSt) ? STATUS_UNSUCCESSFUL : threadSt;
     }
 

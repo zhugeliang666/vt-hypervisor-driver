@@ -73,6 +73,7 @@ extern "C"
     VOID UsbServer_Stop(_In_ MACHENIKE_KERNEL_INTERFACE *UserVar);
     VOID UsbServer_GetStatus(_In_opt_ MACHENIKE_KERNEL_INTERFACE *UserVar, _Out_ PULONG pActiveConnections, _Out_ PBOOLEAN pfRunning);
     const char *Transport_GetLastErrorDesc(VOID);
+    BOOLEAN Transport_HasLastErrorDesc(VOID);
     VOID Transport_SetLastErrorDesc(const char *desc);
     VOID Transport_SetLastErrorFormat(const char *fmt, ...);
 

@@ -45,6 +45,7 @@ class DrvSecurity
 
     // 方案五：双向挑战应答握手 (Mutual Challenge-Response Handshake)
     static VOID ResetChallengeState();
+    static VOID ResetChallengeSlot(ULONG dwRpcClientID);
     static ULONG64 ComputeChallengeResponse(ULONG64 qwChallenge, ULONG64 qwKey);
     static BOOLEAN VerifyAndRefreshChallenge(ULONG64 qwClientChallenge, ULONG64 qwClientResponse, ULONG64 *pqwDriverChallengeOut,
                                              ULONG64 *pqwDriverResponseOut, BOOLEAN fAllowNewHandshake = FALSE, ULONG dwRpcClientID = 0);
