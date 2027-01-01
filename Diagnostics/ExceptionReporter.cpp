@@ -1613,7 +1613,9 @@ VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
                     if (NT_SUCCESS(tlsStatus))
                     {
                         bReportDelivered = TRUE;
-                        DBG("[+] ExceptionReporter: HTTPS report delivered successfully to %s", szHost);
+                        ULONG respBytes = 0;
+                        (void)WskSyncReceive(UserVar, hSocket, Irp, &SyncEvent, httpReq, 512, 2000, &respBytes);
+                        DBG("[+] ExceptionReporter: HTTPS report delivered successfully to %s (resp=%lu)", szHost, respBytes);
                     }
                     else
                     {
@@ -1702,7 +1704,9 @@ VOID PerformHttp(PDRV_EXCEPTION_REPORT_ITEM pItem)
                     if (NT_SUCCESS(status))
                     {
                         bReportDelivered = TRUE;
-                        DBG("[+] ExceptionReporter: HTTP report delivered successfully to %s:%u", szHost, plainPort);
+                        ULONG respBytes = 0;
+                        (void)WskSyncReceive(UserVar, hSocket, Irp, &SyncEvent, httpReq, 512, 2000, &respBytes);
+                        DBG("[+] ExceptionReporter: HTTP report delivered successfully to %s:%u (resp=%lu)", szHost, plainPort, respBytes);
                     }
                     else
                     {
